@@ -14,6 +14,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNamingStrategy
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
@@ -75,12 +76,18 @@ object AgentLlmNetworkHelper {
     suspend fun sendChatCompletion(
         config: AgentLlmConfig,
         messages: List<AgentLlmMessage>
+    ): AgentLlmResult = sendChatCompletion(config, messages, httpClient)
+
+    internal suspend fun sendChatCompletion(
+        config: AgentLlmConfig,
+        messages: List<AgentLlmMessage>,
+        client: HttpClient
     ): AgentLlmResult {
         validateRequest(config, messages)?.let { return it }
 
         return try {
             val request = buildRequest(config, messages)
-            val responseText = httpClient.post(request.url) {
+            val responseText = client.post(request.url) {
                 contentType(ContentType.Application.Json)
                 request.headers.forEach { (key, value) -> header(key, value) }
                 setBody(request.body)
@@ -88,7 +95,7 @@ object AgentLlmNetworkHelper {
 
             parseResponse(config.protocol, responseText)
         } catch (e: Exception) {
-            AgentLlmResult.Failure(e.message ?: "LLM request failed.")
+            AgentLlmResult.Failure("LLM request failed.")
         }
     }
 
@@ -99,6 +106,8 @@ object AgentLlmNetworkHelper {
         config.apiKey.isBlank() -> AgentLlmResult.Failure("API Key is required.")
         config.model.isBlank() -> AgentLlmResult.Failure("Model is required.")
         messages.isEmpty() -> AgentLlmResult.Failure("Messages are required.")
+        config.protocol == AgentLlmProtocol.Anthropic && config.maxTokens <= 0 ->
+            AgentLlmResult.Failure("Max tokens must be greater than 0.")
         else -> null
     }
 
@@ -141,7 +150,10 @@ object AgentLlmNetworkHelper {
     ): AgentLlmRequest {
         val systemContent = messages
             .filter { it.role == AgentLlmRole.System }
-            .joinToString(separator = "\n\n") { it.content }
+            .map { it.content.trim() }
+            .filter { it.isNotBlank() }
+            .joinToString(separator = "\n\n")
+            .trim()
         val bodyMessages = messages.filterNot { it.role == AgentLlmRole.System }
 
         return AgentLlmRequest(
@@ -153,7 +165,7 @@ object AgentLlmNetworkHelper {
             body = buildJsonObject {
                 put("model", config.model)
                 put("max_tokens", config.maxTokens)
-                if (systemContent.isNotEmpty()) {
+                if (systemContent.isNotBlank()) {
                     put("system", systemContent)
                 }
                 put("messages", buildMessagesArray(bodyMessages))
@@ -176,11 +188,11 @@ object AgentLlmNetworkHelper {
     }
 
     private fun parseVendorError(response: JsonObject): AgentLlmResult.Failure? {
-        val message = response["error"]
-            ?.jsonObject
-            ?.get("message")
-            ?.jsonPrimitive
-            ?.content
+        val message = when (val error = response["error"]) {
+            is JsonObject -> error["message"]?.jsonPrimitive?.content
+            is JsonPrimitive -> error.content
+            else -> null
+        }
         return message?.let { AgentLlmResult.Failure(it) }
     }
 
@@ -195,8 +207,11 @@ object AgentLlmNetworkHelper {
             ?.jsonPrimitive
             ?.content
 
-        return content?.let { AgentLlmResult.Success(it) }
-            ?: AgentLlmResult.Failure(PARSE_FAILURE_MESSAGE)
+        return if (content.isNullOrBlank()) {
+            AgentLlmResult.Failure(PARSE_FAILURE_MESSAGE)
+        } else {
+            AgentLlmResult.Success(content)
+        }
     }
 
     private fun parseAnthropicResponse(response: JsonObject): AgentLlmResult {
@@ -204,8 +219,11 @@ object AgentLlmNetworkHelper {
             ?.jsonArray
             ?.firstTextContent()
 
-        return content?.let { AgentLlmResult.Success(it) }
-            ?: AgentLlmResult.Failure(PARSE_FAILURE_MESSAGE)
+        return if (content.isNullOrBlank()) {
+            AgentLlmResult.Failure(PARSE_FAILURE_MESSAGE)
+        } else {
+            AgentLlmResult.Success(content)
+        }
     }
 
     private fun JsonArray.firstTextContent(): String? {
