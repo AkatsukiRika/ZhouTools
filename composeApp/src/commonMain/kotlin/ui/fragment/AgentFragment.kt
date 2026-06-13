@@ -127,6 +127,13 @@ fun AgentFragment(navController: NavHostController) {
                     modifier = Modifier.weight(1f)
                 )
 
+                AgentErrorBanner(
+                    message = state.errorMessage,
+                    onDismiss = {
+                        viewModel.dispatch(AgentAction.DismissError)
+                    }
+                )
+
                 ChatInputBar(
                     value = state.inputText,
                     enabled = !state.isSending,
@@ -423,6 +430,35 @@ private fun MessageBubble(text: String, isUser: Boolean) {
                 lineHeight = 20.sp
             )
         }
+    }
+}
+
+@Composable
+private fun AgentErrorBanner(
+    message: String?,
+    onDismiss: () -> Unit
+) {
+    if (message == null) {
+        return
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(AppColors.Red.copy(alpha = 0.12f))
+            .clickable(onClick = onDismiss)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = message,
+            color = AppColors.Red,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 
