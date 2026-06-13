@@ -1,10 +1,19 @@
 package ui.fragment
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import helper.AgentLlmConfig
+import helper.AgentLlmMessage
+import helper.AgentLlmNetworkHelper
+import helper.AgentLlmProtocol
+import helper.AgentLlmResult
+import helper.AgentLlmRole
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import util.TimeUtil
 
 data class AgentState(
@@ -41,14 +50,19 @@ data class AgentConversation(
 
 data class AgentModel(
     val id: String,
-    val displayName: String
+    val displayName: String,
+    val llmModelId: String
 ) {
     companion object {
         fun defaults(): List<AgentModel> {
             return listOf(
-                AgentModel(id = "fast", displayName = "Fast"),
-                AgentModel(id = DEFAULT_AGENT_MODEL_ID, displayName = "Balanced"),
-                AgentModel(id = "deep", displayName = "Deep")
+                AgentModel(id = "fast", displayName = "Fast", llmModelId = "claude-haiku-4-5"),
+                AgentModel(
+                    id = DEFAULT_AGENT_MODEL_ID,
+                    displayName = "Balanced",
+                    llmModelId = "claude-sonnet-4-6"
+                ),
+                AgentModel(id = "deep", displayName = "Deep", llmModelId = "claude-opus-4-8")
             )
         }
     }
@@ -64,7 +78,7 @@ data class AgentMessage(
     companion object {
         fun welcome(): AgentMessage {
             return AgentMessage(
-                id = "welcome",
+                id = AGENT_WELCOME_MESSAGE_ID,
                 role = AgentRole.Assistant,
                 content = "Hi, I can help you organize ideas, answer questions, or draft something together.",
                 createdAt = 0L,
@@ -96,13 +110,23 @@ sealed interface AgentAction {
     data class SelectModel(val modelId: String) : AgentAction
 }
 
-class AgentViewModel : ViewModel() {
+class AgentViewModel(
+    private val llmSender: suspend (
+        AgentLlmConfig,
+        List<AgentLlmMessage>
+    ) -> AgentLlmResult = AgentLlmNetworkHelper::sendChatCompletion
+) : ViewModel() {
 
     private val _uiState = MutableStateFlow(AgentState())
     val uiState: StateFlow<AgentState> = _uiState.asStateFlow()
 
     private var nextMessageId = 1L
     private var nextConversationId = 1L
+    private var pendingSendJob: Job? = null
+
+    internal suspend fun awaitPendingSend() {
+        pendingSendJob?.join()
+    }
 
     fun dispatch(action: AgentAction) {
         when (action) {
@@ -205,23 +229,26 @@ class AgentViewModel : ViewModel() {
             )
         }
 
-        val assistantMessage = createMessage(
-            role = AgentRole.Assistant,
-            content = buildPlaceholderReply(prompt),
-            status = AgentMessageStatus.Sent
+        val config = AgentLlmConfig(
+            protocol = AgentLlmProtocol.Anthropic,
+            apiKey = AGENT_LLM_API_KEY,
+            baseUrl = AGENT_LLM_BASE_URL,
+            model = state.selectedModel.llmModelId
         )
+        val llmMessages = (state.messages + userMessage).toLlmMessages()
 
-        _uiState.update {
-            val currentMessages = it.messages + assistantMessage
-            it.copy(
-                messages = currentMessages,
-                conversations = it.conversations.updateCurrentConversation(
-                    currentConversationId = it.currentConversationId,
-                    messages = currentMessages,
-                    updatedAt = assistantMessage.createdAt
-                ),
-                isSending = false
-            )
+        pendingSendJob = viewModelScope.launch(
+            start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED
+        ) {
+            when (val result = llmSender(config, llmMessages)) {
+                is AgentLlmResult.Success -> {
+                    appendAssistantMessage(result.content)
+                }
+
+                is AgentLlmResult.Failure -> {
+                    showSendError(result.message)
+                }
+            }
         }
     }
 
@@ -248,8 +275,53 @@ class AgentViewModel : ViewModel() {
         )
     }
 
-    private fun buildPlaceholderReply(prompt: String): String {
-        return "I received: \"$prompt\". Once the LLM API is connected, I will answer this directly."
+    private fun appendAssistantMessage(content: String) {
+        val assistantMessage = createMessage(
+            role = AgentRole.Assistant,
+            content = content,
+            status = AgentMessageStatus.Sent
+        )
+
+        _uiState.update {
+            val currentMessages = it.messages + assistantMessage
+            it.copy(
+                messages = currentMessages,
+                conversations = it.conversations.updateCurrentConversation(
+                    currentConversationId = it.currentConversationId,
+                    messages = currentMessages,
+                    updatedAt = assistantMessage.createdAt
+                ),
+                isSending = false,
+                errorMessage = null
+            )
+        }
+    }
+
+    private fun showSendError(message: String?) {
+        _uiState.update {
+            it.copy(
+                isSending = false,
+                errorMessage = message ?: AGENT_LLM_REQUEST_FAILED_MESSAGE
+            )
+        }
+    }
+
+    private fun List<AgentMessage>.toLlmMessages(): List<AgentLlmMessage> {
+        return filterNot { it.id == AGENT_WELCOME_MESSAGE_ID }
+            .map { message ->
+                AgentLlmMessage(
+                    role = message.role.toLlmRole(),
+                    content = message.content
+                )
+            }
+    }
+
+    private fun AgentRole.toLlmRole(): AgentLlmRole {
+        return when (this) {
+            AgentRole.User -> AgentLlmRole.User
+            AgentRole.Assistant -> AgentLlmRole.Assistant
+            AgentRole.System -> AgentLlmRole.System
+        }
     }
 
     private fun List<AgentConversation>.updateCurrentConversation(
@@ -280,4 +352,8 @@ class AgentViewModel : ViewModel() {
 private const val DEFAULT_AGENT_CONVERSATION_ID = "agent-conversation-initial"
 private const val DEFAULT_AGENT_CONVERSATION_TITLE = "New Conversation"
 private const val DEFAULT_AGENT_MODEL_ID = "balanced"
+private const val AGENT_WELCOME_MESSAGE_ID = "welcome"
+private const val AGENT_LLM_API_KEY = ""
+private const val AGENT_LLM_BASE_URL = ""
+private const val AGENT_LLM_REQUEST_FAILED_MESSAGE = "LLM request failed."
 private const val MAX_AGENT_CONVERSATION_TITLE_LENGTH = 48
