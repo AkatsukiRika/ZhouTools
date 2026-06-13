@@ -5,12 +5,14 @@ import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.MockRequestHandleScope
 import io.ktor.client.engine.mock.respond
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.client.request.HttpRequestPipeline
 import io.ktor.client.request.HttpRequestData
 import io.ktor.client.request.HttpResponseData
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.headersOf
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
@@ -19,6 +21,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
 class AgentLlmNetworkHelperTest {
@@ -49,6 +52,21 @@ class AgentLlmNetworkHelperTest {
     }
 
     @Test
+    fun openAiVersionedBaseUrlDoesNotDuplicateVersionPrefix() {
+        val request = AgentLlmNetworkHelper.buildRequest(
+            config = AgentLlmConfig(
+                protocol = AgentLlmProtocol.OpenAI,
+                apiKey = "openai-key",
+                baseUrl = "https://example.com/v1",
+                model = "gpt-test"
+            ),
+            messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Hello"))
+        )
+
+        assertEquals("https://example.com/v1/chat/completions", request.url)
+    }
+
+    @Test
     fun anthropicRequestUsesMessagesEndpointApiKeyHeaderAndTopLevelSystem() {
         val request = AgentLlmNetworkHelper.buildRequest(
             config = AgentLlmConfig(
@@ -76,6 +94,21 @@ class AgentLlmNetworkHelperTest {
         assertEquals("Hello", request.body["messages"]?.jsonArray?.get(0)?.jsonObject?.get("content")?.jsonPrimitive?.content)
         assertEquals("assistant", request.body["messages"]?.jsonArray?.get(1)?.jsonObject?.get("role")?.jsonPrimitive?.content)
         assertEquals("Hi", request.body["messages"]?.jsonArray?.get(1)?.jsonObject?.get("content")?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun anthropicVersionedBaseUrlDoesNotDuplicateVersionPrefix() {
+        val request = AgentLlmNetworkHelper.buildRequest(
+            config = AgentLlmConfig(
+                protocol = AgentLlmProtocol.Anthropic,
+                apiKey = "anthropic-key",
+                baseUrl = "https://anthropic.example/v1",
+                model = "claude-test"
+            ),
+            messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Hello"))
+        )
+
+        assertEquals("https://anthropic.example/v1/messages", request.url)
     }
 
     @Test
@@ -325,6 +358,35 @@ class AgentLlmNetworkHelperTest {
 
         assertIs<AgentLlmResult.Failure>(result)
         assertEquals("LLM request failed.", result.message)
+    }
+
+    @Test
+    fun sendChatCompletionWithInjectedClientRethrowsCancellation() {
+        val client = HttpClient(MockEngine) {
+            engine {
+                addHandler {
+                    respond("""{"choices":[]}""")
+                }
+            }
+        }
+        client.requestPipeline.intercept(HttpRequestPipeline.Phases.Before) {
+            throw CancellationException("caller cancelled")
+        }
+
+        runBlocking {
+            assertFailsWith<CancellationException> {
+                AgentLlmNetworkHelper.sendChatCompletion(
+                    config = AgentLlmConfig(
+                        protocol = AgentLlmProtocol.OpenAI,
+                        apiKey = "openai-key",
+                        baseUrl = "https://example.com",
+                        model = "gpt-test"
+                    ),
+                    messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Hello")),
+                    client = client
+                )
+            }
+        }
     }
 
     @Test

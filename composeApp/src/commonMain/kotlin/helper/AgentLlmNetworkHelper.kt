@@ -9,6 +9,7 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -94,6 +95,8 @@ object AgentLlmNetworkHelper {
             }.bodyAsText()
 
             parseResponse(config.protocol, responseText)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             AgentLlmResult.Failure("LLM request failed.")
         }
@@ -184,7 +187,12 @@ object AgentLlmNetworkHelper {
 
     private fun endpointUrl(baseUrl: String, defaultBaseUrl: String, endpoint: String): String {
         val root = baseUrl.ifBlank { defaultBaseUrl }.trimEnd('/')
-        return root + endpoint
+        val endpointPath = if (root.endsWith("/v1") && endpoint.startsWith("/v1/")) {
+            endpoint.removePrefix("/v1")
+        } else {
+            endpoint
+        }
+        return root + endpointPath
     }
 
     private fun parseVendorError(response: JsonObject): AgentLlmResult.Failure? {
