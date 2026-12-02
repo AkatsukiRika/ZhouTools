@@ -1,7 +1,12 @@
 package ui.fragment
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -9,11 +14,13 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,6 +31,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -41,11 +52,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -60,15 +73,16 @@ import global.AppColors
 import hideSoftwareKeyboard
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
-import ui.widget.BaseImmersiveScene
 import ui.widget.AutoSyncIndicator
+import ui.widget.BaseImmersiveScene
 import zhoutools.composeapp.generated.resources.Res
 import zhoutools.composeapp.generated.resources.agent
 import zhoutools.composeapp.generated.resources.agent_empty_subtitle
 import zhoutools.composeapp.generated.resources.agent_empty_title
-import zhoutools.composeapp.generated.resources.agent_model
 import zhoutools.composeapp.generated.resources.agent_message_hint
+import zhoutools.composeapp.generated.resources.agent_model
 import zhoutools.composeapp.generated.resources.agent_new_chat
+import zhoutools.composeapp.generated.resources.agent_thinking
 import zhoutools.composeapp.generated.resources.ic_add
 import zhoutools.composeapp.generated.resources.ic_agent
 import zhoutools.composeapp.generated.resources.ic_arrow_down
@@ -127,6 +141,7 @@ fun AgentFragment(navController: NavHostController) {
                 )
 
                 ChatContent(
+                    conversationId = state.currentConversationId,
                     messages = state.messages,
                     modifier = Modifier.weight(1f)
                 )
@@ -342,13 +357,16 @@ private fun AgentConversationDrawer(
             )
         }
 
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState()),
+                .weight(1f),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            conversations.forEach { conversation ->
+            items(
+                items = conversations,
+                key = { it.id }
+            ) { conversation ->
                 ConversationHistoryItem(
                     conversation = conversation,
                     selected = conversation.id == currentConversationId,
@@ -388,33 +406,94 @@ private fun ConversationHistoryItem(
 }
 
 @Composable
-private fun ChatContent(messages: List<AgentMessage>, modifier: Modifier = Modifier) {
+private fun ChatContent(
+    conversationId: String,
+    messages: List<AgentMessage>,
+    modifier: Modifier = Modifier
+) {
     if (messages.isEmpty()) {
         AgentEmptyGuide(modifier = modifier)
         return
     }
 
-    val scrollState = rememberScrollState()
+    val listState = rememberLazyListState()
+    var autoScrollPinned by remember(conversationId) { mutableStateOf(true) }
+    var isProgrammaticScroll by remember(conversationId) { mutableStateOf(false) }
+    val lastMessage = messages.lastOrNull()
+    val lastMessageId = lastMessage?.id
+    val lastMessageLength = lastMessage?.content?.length ?: 0
 
-    LaunchedEffect(messages.size) {
-        withFrameNanos { }
-        scrollState.animateScrollTo(scrollState.maxValue)
+    LaunchedEffect(listState, conversationId) {
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
+            .collect { (scrolling, canScrollForward) ->
+                if (!canScrollForward) {
+                    autoScrollPinned = true
+                } else if (scrolling && !isProgrammaticScroll) {
+                    autoScrollPinned = false
+                }
+            }
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .verticalScroll(scrollState)
-            .padding(horizontal = 16.dp),
+    LaunchedEffect(conversationId, messages.size, lastMessageId) {
+        if (messages.isNotEmpty()) {
+            autoScrollPinned = true
+            withFrameNanos { }
+            isProgrammaticScroll = true
+            try {
+                listState.scrollToBottom(messages.lastIndex)
+            } finally {
+                isProgrammaticScroll = false
+            }
+        }
+    }
+
+    LaunchedEffect(lastMessageId, lastMessageLength) {
+        if (messages.isNotEmpty() && autoScrollPinned && (!listState.isScrollInProgress || isProgrammaticScroll)) {
+            withFrameNanos { }
+            isProgrammaticScroll = true
+            try {
+                listState.scrollToBottom(messages.lastIndex)
+            } finally {
+                isProgrammaticScroll = false
+            }
+        }
+    }
+
+    LazyColumn(
+        state = listState,
+        modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Spacer(modifier = Modifier.height(4.dp))
+        items(
+            items = messages,
+            key = { it.id }
+        ) { message ->
+            if (message.isThinkingPlaceholder) {
+                ThinkingBubble()
+            } else {
+                MessageBubble(
+                    text = message.content,
+                    isUser = message.role == AgentRole.User
+                )
+            }
+        }
+    }
+}
 
-        messages.forEach { message ->
-            MessageBubble(
-                text = message.content,
-                isUser = message.role == AgentRole.User
-            )
+private suspend fun LazyListState.scrollToBottom(lastIndex: Int) {
+    if (lastIndex < 0) return
+    val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()
+    if (lastVisible == null || lastVisible.index < lastIndex) {
+        scrollToItem(lastIndex)
+        withFrameNanos { }
+    }
+    val updatedLastVisible = layoutInfo.visibleItemsInfo.lastOrNull()
+    if (updatedLastVisible != null && updatedLastVisible.index == lastIndex) {
+        val viewportEnd = layoutInfo.viewportEndOffset - layoutInfo.afterContentPadding
+        val overflow = (updatedLastVisible.offset + updatedLastVisible.size) - viewportEnd
+        if (overflow > 0) {
+            scrollBy(overflow.toFloat())
         }
     }
 }
@@ -468,6 +547,60 @@ private fun AgentEmptyGuide(modifier: Modifier = Modifier) {
                 fontSize = 14.sp,
                 lineHeight = 20.sp,
                 textAlign = TextAlign.Center
+            )
+        }
+    }
+}
+
+@Composable
+private fun ThinkingBubble() {
+    val transition = rememberInfiniteTransition()
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Start
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color.White)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                repeat(3) { index ->
+                    val alpha by transition.animateFloat(
+                        initialValue = 0.28f,
+                        targetValue = 1f,
+                        animationSpec = infiniteRepeatable(
+                            animation = tween(
+                                durationMillis = 600,
+                                delayMillis = index * 160,
+                                easing = LinearEasing
+                            ),
+                            repeatMode = RepeatMode.Reverse
+                        )
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .alpha(alpha)
+                            .clip(CircleShape)
+                            .background(AppColors.Theme)
+                    )
+                }
+            }
+
+            Text(
+                text = stringResource(Res.string.agent_thinking),
+                color = Color.Gray,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                lineHeight = 20.sp
             )
         }
     }

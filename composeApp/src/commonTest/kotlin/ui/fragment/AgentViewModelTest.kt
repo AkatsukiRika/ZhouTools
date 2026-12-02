@@ -3,13 +3,19 @@ package ui.fragment
 import helper.AgentLlmConfig
 import helper.AgentLlmMessage
 import helper.AgentLlmProtocol
-import helper.AgentLlmResult
 import helper.AgentLlmRole
+import helper.AgentLlmStreamEvent
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.runBlocking
 
 class AgentViewModelTest {
@@ -22,6 +28,7 @@ class AgentViewModelTest {
 
         assertEquals("", state.inputText)
         assertFalse(state.isSending)
+        assertFalse(state.isThinking)
         assertNull(state.errorMessage)
         assertEquals(1, state.conversations.size)
         assertEquals(state.conversations.first().id, state.currentConversationId)
@@ -61,9 +68,15 @@ class AgentViewModelTest {
     }
 
     @Test
-    fun sendMessageAppendsUserAndAssistantMessages() = runBlocking {
+    fun sendMessageStreamsUserAndAssistantMessages() = runBlocking {
         val viewModel = AgentViewModel(
-            llmSender = { _, _ -> AgentLlmResult.Success("Here is the plan.") }
+            llmStreamer = { _, _ ->
+                flowOf(
+                    AgentLlmStreamEvent.TextDelta("Here is "),
+                    AgentLlmStreamEvent.TextDelta("the plan."),
+                    AgentLlmStreamEvent.Completed
+                )
+            }
         )
 
         viewModel.dispatch(AgentAction.InputChanged("Plan my day"))
@@ -73,6 +86,7 @@ class AgentViewModelTest {
         val state = viewModel.uiState.value
         assertEquals("", state.inputText)
         assertFalse(state.isSending)
+        assertFalse(state.isThinking)
         assertNull(state.errorMessage)
         assertEquals(2, state.messages.size)
         assertEquals(AgentRole.User, state.messages[0].role)
@@ -84,14 +98,61 @@ class AgentViewModelTest {
     }
 
     @Test
-    fun sendMessagePassesSelectedClaudeModelToLlmSender() = runBlocking {
+    fun sendMessageShowsThinkingStateUntilFirstVisibleDeltaAndAppendsIncrementally() = runBlocking {
+        val streamChannel = Channel<AgentLlmStreamEvent>(Channel.UNLIMITED)
+        val viewModel = AgentViewModel(
+            llmStreamer = { _, _ -> streamChannel.receiveAsFlow() },
+            coroutineScope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
+        )
+
+        viewModel.dispatch(AgentAction.InputChanged("Explain SSE"))
+        viewModel.dispatch(AgentAction.SendMessage)
+
+        val thinkingState = viewModel.uiState.value
+        assertTrue(thinkingState.isSending)
+        assertTrue(thinkingState.isThinking)
+        assertEquals(2, thinkingState.messages.size)
+        val placeholderId = thinkingState.messages[1].id
+        assertTrue(thinkingState.messages[1].isThinkingPlaceholder)
+        assertEquals(AgentMessageStatus.Sending, thinkingState.messages[1].status)
+
+        streamChannel.send(AgentLlmStreamEvent.TextDelta("\n"))
+        assertTrue(viewModel.uiState.value.isThinking)
+
+        streamChannel.send(AgentLlmStreamEvent.TextDelta("Server-Sent"))
+        val firstChunkState = viewModel.uiState.value
+        assertFalse(firstChunkState.isThinking)
+        assertTrue(firstChunkState.isSending)
+        assertEquals(placeholderId, firstChunkState.messages[1].id)
+        assertEquals("\nServer-Sent", firstChunkState.messages[1].content)
+        assertEquals(AgentMessageStatus.Sending, firstChunkState.messages[1].status)
+
+        streamChannel.send(AgentLlmStreamEvent.TextDelta(" Events"))
+        assertEquals("\nServer-Sent Events", viewModel.uiState.value.messages[1].content)
+
+        streamChannel.send(AgentLlmStreamEvent.Completed)
+        streamChannel.close()
+        viewModel.awaitPendingSend()
+
+        val finalState = viewModel.uiState.value
+        assertFalse(finalState.isSending)
+        assertFalse(finalState.isThinking)
+        assertEquals("\nServer-Sent Events", finalState.messages[1].content)
+        assertEquals(AgentMessageStatus.Sent, finalState.messages[1].status)
+    }
+
+    @Test
+    fun sendMessagePassesSelectedClaudeModelToLlmStreamer() = runBlocking {
         var capturedConfig: AgentLlmConfig? = null
         var capturedMessages: List<AgentLlmMessage> = emptyList()
         val viewModel = AgentViewModel(
-            llmSender = { config, messages ->
+            llmStreamer = { config, messages ->
                 capturedConfig = config
                 capturedMessages = messages
-                AgentLlmResult.Success("Deep answer")
+                flowOf(
+                    AgentLlmStreamEvent.TextDelta("Deep answer"),
+                    AgentLlmStreamEvent.Completed
+                )
             }
         )
 
@@ -108,9 +169,11 @@ class AgentViewModelTest {
     }
 
     @Test
-    fun sendFailureKeepsUserMessageAndShowsError() = runBlocking {
+    fun sendFailureDuringThinkingRemovesPlaceholderAndShowsError() = runBlocking {
         val viewModel = AgentViewModel(
-            llmSender = { _, _ -> AgentLlmResult.Failure("API Key is required.") }
+            llmStreamer = { _, _ ->
+                flowOf(AgentLlmStreamEvent.Failure("API Key is required."))
+            }
         )
 
         viewModel.dispatch(AgentAction.InputChanged("Hello"))
@@ -119,6 +182,7 @@ class AgentViewModelTest {
 
         val state = viewModel.uiState.value
         assertFalse(state.isSending)
+        assertFalse(state.isThinking)
         assertEquals("API Key is required.", state.errorMessage)
         assertEquals(1, state.messages.size)
         assertEquals(AgentRole.User, state.messages[0].role)
@@ -126,9 +190,65 @@ class AgentViewModelTest {
     }
 
     @Test
+    fun sendFailureAfterPartialDeltasKeepsPartialAssistantMessageAsFailed() = runBlocking {
+        val viewModel = AgentViewModel(
+            llmStreamer = { _, _ ->
+                flowOf(
+                    AgentLlmStreamEvent.TextDelta("Partial response"),
+                    AgentLlmStreamEvent.Failure("Connection lost.")
+                )
+            }
+        )
+
+        viewModel.dispatch(AgentAction.InputChanged("Hello"))
+        viewModel.dispatch(AgentAction.SendMessage)
+        viewModel.awaitPendingSend()
+
+        val state = viewModel.uiState.value
+        assertFalse(state.isSending)
+        assertFalse(state.isThinking)
+        assertEquals("Connection lost.", state.errorMessage)
+        assertEquals(2, state.messages.size)
+        assertEquals("Partial response", state.messages[1].content)
+        assertEquals(AgentMessageStatus.Failed, state.messages[1].status)
+    }
+
+    @Test
+    fun switchingConversationDuringStreamKeepsDeltasInOriginConversation() = runBlocking {
+        val streamChannel = Channel<AgentLlmStreamEvent>(Channel.UNLIMITED)
+        val viewModel = AgentViewModel(
+            llmStreamer = { _, _ -> streamChannel.receiveAsFlow() },
+            coroutineScope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
+        )
+        val firstConversationId = viewModel.uiState.value.currentConversationId
+
+        viewModel.dispatch(AgentAction.InputChanged("First question"))
+        viewModel.dispatch(AgentAction.SendMessage)
+        viewModel.dispatch(AgentAction.CreateConversation)
+
+        assertTrue(viewModel.uiState.value.messages.isEmpty())
+
+        streamChannel.send(AgentLlmStreamEvent.TextDelta("First answer"))
+        streamChannel.send(AgentLlmStreamEvent.Completed)
+        streamChannel.close()
+        viewModel.awaitPendingSend()
+
+        assertTrue(viewModel.uiState.value.messages.isEmpty())
+
+        viewModel.dispatch(AgentAction.OpenConversation(firstConversationId))
+        val firstConvState = viewModel.uiState.value
+        assertEquals(2, firstConvState.messages.size)
+        assertEquals("First question", firstConvState.messages[0].content)
+        assertEquals("First answer", firstConvState.messages[1].content)
+        assertEquals(AgentMessageStatus.Sent, firstConvState.messages[1].status)
+    }
+
+    @Test
     fun dismissErrorClearsErrorMessage() = runBlocking {
         val viewModel = AgentViewModel(
-            llmSender = { _, _ -> AgentLlmResult.Failure("API Key is required.") }
+            llmStreamer = { _, _ ->
+                flowOf(AgentLlmStreamEvent.Failure("API Key is required."))
+            }
         )
 
         viewModel.dispatch(AgentAction.InputChanged("Hello"))
@@ -155,7 +275,12 @@ class AgentViewModelTest {
     @Test
     fun openConversationSwitchesCurrentMessages() = runBlocking {
         val viewModel = AgentViewModel(
-            llmSender = { _, _ -> AgentLlmResult.Success("Answer") }
+            llmStreamer = { _, _ ->
+                flowOf(
+                    AgentLlmStreamEvent.TextDelta("Answer"),
+                    AgentLlmStreamEvent.Completed
+                )
+            }
         )
         val firstConversationId = viewModel.uiState.value.currentConversationId
         viewModel.dispatch(AgentAction.InputChanged("First chat"))
@@ -188,7 +313,12 @@ class AgentViewModelTest {
     @Test
     fun firstUserMessageBecomesConversationTitle() = runBlocking {
         val viewModel = AgentViewModel(
-            llmSender = { _, _ -> AgentLlmResult.Success("Summary") }
+            llmStreamer = { _, _ ->
+                flowOf(
+                    AgentLlmStreamEvent.TextDelta("Summary"),
+                    AgentLlmStreamEvent.Completed
+                )
+            }
         )
 
         viewModel.dispatch(AgentAction.InputChanged("Summarize project status"))

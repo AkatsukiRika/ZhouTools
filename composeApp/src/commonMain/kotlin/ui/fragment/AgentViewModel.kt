@@ -6,9 +6,13 @@ import helper.AgentLlmConfig
 import helper.AgentLlmMessage
 import helper.AgentLlmNetworkHelper
 import helper.AgentLlmProtocol
-import helper.AgentLlmResult
 import helper.AgentLlmRole
+import helper.AgentLlmStreamEvent
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -28,6 +32,9 @@ data class AgentState(
 ) {
     val selectedModel: AgentModel
         get() = availableModels.firstOrNull { it.id == selectedModelId } ?: availableModels.first()
+
+    val isThinking: Boolean
+        get() = messages.any { it.isThinkingPlaceholder }
 }
 
 data class AgentConversation(
@@ -74,7 +81,12 @@ data class AgentMessage(
     val content: String,
     val createdAt: Long,
     val status: AgentMessageStatus
-)
+) {
+    val isThinkingPlaceholder: Boolean
+        get() = role == AgentRole.Assistant &&
+            status == AgentMessageStatus.Sending &&
+            content.isBlank()
+}
 
 enum class AgentRole {
     User,
@@ -99,11 +111,15 @@ sealed interface AgentAction {
 }
 
 class AgentViewModel(
-    private val llmSender: suspend (
+    private val llmStreamer: (
         AgentLlmConfig,
         List<AgentLlmMessage>
-    ) -> AgentLlmResult = AgentLlmNetworkHelper::sendChatCompletion
+    ) -> Flow<AgentLlmStreamEvent> = AgentLlmNetworkHelper::streamChatCompletion,
+    private val coroutineScope: CoroutineScope? = null
 ) : ViewModel() {
+
+    private val activeScope: CoroutineScope
+        get() = coroutineScope ?: viewModelScope
 
     private val _uiState = MutableStateFlow(AgentState())
     val uiState: StateFlow<AgentState> = _uiState.asStateFlow()
@@ -196,21 +212,37 @@ class AgentViewModel(
             return
         }
 
+        val targetConversationId = state.currentConversationId
         val userMessage = createMessage(
             role = AgentRole.User,
             content = prompt,
             status = AgentMessageStatus.Sent
         )
+        val llmMessages = (state.messages + userMessage).toLlmMessages()
+        val assistantPlaceholder = createMessage(
+            role = AgentRole.Assistant,
+            content = "",
+            status = AgentMessageStatus.Sending
+        )
 
-        _uiState.update {
-            val currentMessages = it.messages + userMessage
-            it.copy(
-                messages = currentMessages,
-                conversations = it.conversations.updateCurrentConversation(
-                    currentConversationId = it.currentConversationId,
-                    messages = currentMessages,
-                    updatedAt = userMessage.createdAt
-                ),
+        _uiState.update { current ->
+            val baseMessages = current.conversations
+                .firstOrNull { it.id == targetConversationId }
+                ?.messages
+                ?: current.messages
+            val updatedMessages = baseMessages + userMessage + assistantPlaceholder
+            val updatedConversations = current.conversations.updateConversation(
+                conversationId = targetConversationId,
+                messages = updatedMessages,
+                updatedAt = userMessage.createdAt
+            )
+            current.copy(
+                messages = if (current.currentConversationId == targetConversationId) {
+                    updatedMessages
+                } else {
+                    current.messages
+                },
+                conversations = updatedConversations,
                 inputText = "",
                 isSending = true,
                 errorMessage = null
@@ -223,26 +255,75 @@ class AgentViewModel(
             baseUrl = AGENT_LLM_BASE_URL,
             model = state.selectedModel.llmModelId
         )
-        val llmMessages = (state.messages + userMessage).toLlmMessages()
 
-        pendingSendJob = viewModelScope.launch(
-            start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED
-        ) {
-            when (val result = llmSender(config, llmMessages)) {
-                is AgentLlmResult.Success -> {
-                    appendAssistantMessage(result.content)
+        pendingSendJob = activeScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var terminated = false
+            try {
+                llmStreamer(config, llmMessages).collect { event ->
+                    when (event) {
+                        is AgentLlmStreamEvent.TextDelta -> {
+                            if (event.delta.isNotEmpty()) {
+                                appendAssistantDelta(
+                                    conversationId = targetConversationId,
+                                    messageId = assistantPlaceholder.id,
+                                    delta = event.delta
+                                )
+                            }
+                        }
+
+                        AgentLlmStreamEvent.Completed -> {
+                            terminated = true
+                            completeAssistantMessage(
+                                conversationId = targetConversationId,
+                                messageId = assistantPlaceholder.id
+                            )
+                        }
+
+                        is AgentLlmStreamEvent.Failure -> {
+                            terminated = true
+                            failAssistantMessage(
+                                conversationId = targetConversationId,
+                                messageId = assistantPlaceholder.id,
+                                errorMessage = event.message
+                            )
+                        }
+                    }
                 }
 
-                is AgentLlmResult.Failure -> {
-                    showSendError(result.message)
+                if (!terminated) {
+                    val targetMessage = _uiState.value.conversations
+                        .firstOrNull { it.id == targetConversationId }
+                        ?.messages
+                        ?.firstOrNull { it.id == assistantPlaceholder.id }
+
+                    if (targetMessage != null && targetMessage.content.isNotBlank()) {
+                        completeAssistantMessage(
+                            conversationId = targetConversationId,
+                            messageId = assistantPlaceholder.id
+                        )
+                    } else {
+                        failAssistantMessage(
+                            conversationId = targetConversationId,
+                            messageId = assistantPlaceholder.id,
+                            errorMessage = null
+                        )
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failAssistantMessage(
+                    conversationId = targetConversationId,
+                    messageId = assistantPlaceholder.id,
+                    errorMessage = null
+                )
             }
         }
     }
 
     private fun retryMessage(messageId: String) {
         val failedMessage = _uiState.value.messages.firstOrNull {
-            it.id == messageId && it.status == AgentMessageStatus.Failed
+            it.id == messageId && it.role == AgentRole.User && it.status == AgentMessageStatus.Failed
         } ?: return
 
         _uiState.update { it.copy(inputText = failedMessage.content, errorMessage = null) }
@@ -263,44 +344,122 @@ class AgentViewModel(
         )
     }
 
-    private fun appendAssistantMessage(content: String) {
-        val assistantMessage = createMessage(
-            role = AgentRole.Assistant,
-            content = content,
-            status = AgentMessageStatus.Sent
-        )
+    private fun appendAssistantDelta(
+        conversationId: String,
+        messageId: String,
+        delta: String
+    ) {
+        val now = TimeUtil.currentTimeMillis()
+        _uiState.update { current ->
+            val targetConversation = current.conversations.firstOrNull { it.id == conversationId }
+                ?: return@update current
+            val updatedMessages = targetConversation.messages.map { message ->
+                if (message.id == messageId) {
+                    message.copy(content = message.content + delta)
+                } else {
+                    message
+                }
+            }
+            val updatedConversations = current.conversations.updateConversation(
+                conversationId = conversationId,
+                messages = updatedMessages,
+                updatedAt = now
+            )
+            current.copy(
+                messages = if (current.currentConversationId == conversationId) {
+                    updatedMessages
+                } else {
+                    current.messages
+                },
+                conversations = updatedConversations
+            )
+        }
+    }
 
-        _uiState.update {
-            val currentMessages = it.messages + assistantMessage
-            it.copy(
-                messages = currentMessages,
-                conversations = it.conversations.updateCurrentConversation(
-                    currentConversationId = it.currentConversationId,
-                    messages = currentMessages,
-                    updatedAt = assistantMessage.createdAt
-                ),
+    private fun completeAssistantMessage(
+        conversationId: String,
+        messageId: String
+    ) {
+        val now = TimeUtil.currentTimeMillis()
+        _uiState.update { current ->
+            val targetConversation = current.conversations.firstOrNull { it.id == conversationId }
+            if (targetConversation == null) {
+                return@update current.copy(isSending = false, errorMessage = null)
+            }
+            val updatedMessages = targetConversation.messages.map { message ->
+                if (message.id == messageId) {
+                    message.copy(status = AgentMessageStatus.Sent)
+                } else {
+                    message
+                }
+            }
+            val updatedConversations = current.conversations.updateConversation(
+                conversationId = conversationId,
+                messages = updatedMessages,
+                updatedAt = now
+            )
+            current.copy(
+                messages = if (current.currentConversationId == conversationId) {
+                    updatedMessages
+                } else {
+                    current.messages
+                },
+                conversations = updatedConversations,
                 isSending = false,
                 errorMessage = null
             )
         }
     }
 
-    private fun showSendError(message: String?) {
-        _uiState.update {
-            it.copy(
+    private fun failAssistantMessage(
+        conversationId: String,
+        messageId: String,
+        errorMessage: String?
+    ) {
+        val now = TimeUtil.currentTimeMillis()
+        _uiState.update { current ->
+            val targetConversation = current.conversations.firstOrNull { it.id == conversationId }
+            if (targetConversation == null) {
+                return@update current.copy(
+                    isSending = false,
+                    errorMessage = errorMessage ?: AGENT_LLM_REQUEST_FAILED_MESSAGE
+                )
+            }
+            val updatedMessages = targetConversation.messages.mapNotNull { message ->
+                if (message.id != messageId) {
+                    message
+                } else if (message.content.isBlank()) {
+                    null
+                } else {
+                    message.copy(status = AgentMessageStatus.Failed)
+                }
+            }
+            val updatedConversations = current.conversations.updateConversation(
+                conversationId = conversationId,
+                messages = updatedMessages,
+                updatedAt = now
+            )
+            current.copy(
+                messages = if (current.currentConversationId == conversationId) {
+                    updatedMessages
+                } else {
+                    current.messages
+                },
+                conversations = updatedConversations,
                 isSending = false,
-                errorMessage = message ?: AGENT_LLM_REQUEST_FAILED_MESSAGE
+                errorMessage = errorMessage ?: AGENT_LLM_REQUEST_FAILED_MESSAGE
             )
         }
     }
 
     private fun List<AgentMessage>.toLlmMessages(): List<AgentLlmMessage> {
-        return map { message ->
-            AgentLlmMessage(
-                role = message.role.toLlmRole(),
-                content = message.content
-            )
-        }
+        return filterNot { it.isThinkingPlaceholder }
+            .map { message ->
+                AgentLlmMessage(
+                    role = message.role.toLlmRole(),
+                    content = message.content
+                )
+            }
     }
 
     private fun AgentRole.toLlmRole(): AgentLlmRole {
@@ -311,13 +470,13 @@ class AgentViewModel(
         }
     }
 
-    private fun List<AgentConversation>.updateCurrentConversation(
-        currentConversationId: String,
+    private fun List<AgentConversation>.updateConversation(
+        conversationId: String,
         messages: List<AgentMessage>,
         updatedAt: Long
     ): List<AgentConversation> {
         return map { conversation ->
-            if (conversation.id == currentConversationId) {
+            if (conversation.id == conversationId) {
                 conversation.copy(
                     title = messages.firstUserMessageTitle() ?: conversation.title,
                     messages = messages,

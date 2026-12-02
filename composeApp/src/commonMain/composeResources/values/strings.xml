@@ -160,4 +160,5 @@
     <string name="agent_model">Model</string>
     <string name="agent_empty_title">How can I help you today?</string>
     <string name="agent_empty_subtitle">Start a conversation with our cutting-edge Agent.</string>
+    <string name="agent_thinking">Thinking…</string>
 </resources>

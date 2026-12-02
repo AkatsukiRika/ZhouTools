@@ -5,17 +5,20 @@ import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.MockRequestHandleScope
 import io.ktor.client.engine.mock.respond
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
-import io.ktor.client.request.HttpRequestPipeline
 import io.ktor.client.request.HttpRequestData
+import io.ktor.client.request.HttpRequestPipeline
 import io.ktor.client.request.HttpResponseData
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -23,6 +26,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 
 class AgentLlmNetworkHelperTest {
 
@@ -44,11 +48,37 @@ class AgentLlmNetworkHelperTest {
         assertEquals("https://example.com/v1/chat/completions", request.url)
         assertEquals("Bearer openai-key", request.headers["Authorization"])
         assertEquals("gpt-test", request.body["model"]?.jsonPrimitive?.content)
+        assertNull(request.body["stream"])
         assertEquals(2, request.body["messages"]?.jsonArray?.size)
         assertEquals("system", request.body["messages"]?.jsonArray?.get(0)?.jsonObject?.get("role")?.jsonPrimitive?.content)
         assertEquals("Be concise.", request.body["messages"]?.jsonArray?.get(0)?.jsonObject?.get("content")?.jsonPrimitive?.content)
         assertEquals("user", request.body["messages"]?.jsonArray?.get(1)?.jsonObject?.get("role")?.jsonPrimitive?.content)
         assertEquals("Hello", request.body["messages"]?.jsonArray?.get(1)?.jsonObject?.get("content")?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun buildRequestAddsStreamFlagWhenStreamingEnabled() {
+        val openAiRequest = AgentLlmNetworkHelper.buildRequest(
+            config = AgentLlmConfig(
+                protocol = AgentLlmProtocol.OpenAI,
+                apiKey = "openai-key",
+                model = "gpt-test"
+            ),
+            messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Hello")),
+            stream = true
+        )
+        val anthropicRequest = AgentLlmNetworkHelper.buildRequest(
+            config = AgentLlmConfig(
+                protocol = AgentLlmProtocol.Anthropic,
+                apiKey = "anthropic-key",
+                model = "claude-test"
+            ),
+            messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Hello")),
+            stream = true
+        )
+
+        assertEquals(true, openAiRequest.body["stream"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(true, anthropicRequest.body["stream"]?.jsonPrimitive?.booleanOrNull)
     }
 
     @Test
@@ -405,6 +435,232 @@ class AgentLlmNetworkHelperTest {
 
         assertIs<AgentLlmResult.Failure>(result)
         assertEquals("Failed to parse LLM response.", result.message)
+    }
+
+    @Test
+    fun streamAnthropicSseEmitsTextDeltasSkipsThinkingAndCompletes() = runBlocking {
+        var capturedRequest: HttpRequestData? = null
+        val ssePayload = """
+            : keep-alive
+            event: message_start
+            data: {"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[]}}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Reasoning step..."}}
+
+            event: content_block_stop
+            data: {"type":"content_block_stop","index":0}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+            event: ping
+            data: {"type":"ping"}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hello"}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" "}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Claude!"}}
+
+            event: message_stop
+            data: {"type":"message_stop"}
+        """.trimIndent()
+
+        val client = mockJsonClient { request ->
+            capturedRequest = request
+            respond(
+                content = ssePayload,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString())
+            )
+        }
+
+        val events = AgentLlmNetworkHelper.streamChatCompletion(
+            config = AgentLlmConfig(
+                protocol = AgentLlmProtocol.Anthropic,
+                apiKey = "anthropic-key",
+                baseUrl = "https://anthropic.example",
+                model = "claude-sonnet-5-5"
+            ),
+            messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Hi")),
+            client = client
+        ).toList()
+
+        assertEquals(ContentType.Text.EventStream.toString(), capturedRequest?.headers?.get(HttpHeaders.Accept))
+        assertEquals(
+            listOf(
+                AgentLlmStreamEvent.TextDelta("Hello"),
+                AgentLlmStreamEvent.TextDelta(" "),
+                AgentLlmStreamEvent.TextDelta("Claude!"),
+                AgentLlmStreamEvent.Completed
+            ),
+            events
+        )
+    }
+
+    @Test
+    fun streamOpenAiSseEmitsTextDeltasIgnoresNullContentAndStopsAtDone() = runBlocking {
+        val ssePayload = """
+            data: {"choices":[{"index":0,"delta":{"role":"assistant","content":null}}]}
+
+            data: {"choices":[{"index":0,"delta":{"content":"Streamed"}}]}
+
+            data: {"choices":[{"index":0,"delta":{"content":" reply"}}]}
+
+            data: {"choices":[],"usage":{"total_tokens":10}}
+
+            data: [DONE]
+        """.trimIndent()
+
+        val client = mockJsonClient {
+            respond(
+                content = ssePayload,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString())
+            )
+        }
+
+        val events = AgentLlmNetworkHelper.streamChatCompletion(
+            config = AgentLlmConfig(
+                protocol = AgentLlmProtocol.OpenAI,
+                apiKey = "openai-key",
+                baseUrl = "https://example.com",
+                model = "gpt-test"
+            ),
+            messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Hi")),
+            client = client
+        ).toList()
+
+        assertEquals(
+            listOf(
+                AgentLlmStreamEvent.TextDelta("Streamed"),
+                AgentLlmStreamEvent.TextDelta(" reply"),
+                AgentLlmStreamEvent.Completed
+            ),
+            events
+        )
+    }
+
+    @Test
+    fun streamMidStreamErrorEventEmitsFailure() = runBlocking {
+        val ssePayload = """
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Partial"}}
+
+            event: error
+            data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+        """.trimIndent()
+
+        val client = mockJsonClient {
+            respond(
+                content = ssePayload,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString())
+            )
+        }
+
+        val events = AgentLlmNetworkHelper.streamChatCompletion(
+            config = AgentLlmConfig(
+                protocol = AgentLlmProtocol.Anthropic,
+                apiKey = "anthropic-key",
+                model = "claude-test"
+            ),
+            messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Hi")),
+            client = client
+        ).toList()
+
+        assertEquals(
+            listOf(
+                AgentLlmStreamEvent.TextDelta("Partial"),
+                AgentLlmStreamEvent.Failure("Overloaded")
+            ),
+            events
+        )
+    }
+
+    @Test
+    fun streamHttpErrorJsonEmitsVendorFailureMessage() = runBlocking {
+        val client = mockJsonClient {
+            respond(
+                content = """{"type":"error","error":{"message":"Invalid API key"}}""",
+                status = HttpStatusCode.Unauthorized,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString())
+            )
+        }
+
+        val events = AgentLlmNetworkHelper.streamChatCompletion(
+            config = AgentLlmConfig(
+                protocol = AgentLlmProtocol.Anthropic,
+                apiKey = "bad-key",
+                model = "claude-test"
+            ),
+            messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Hi")),
+            client = client
+        ).toList()
+
+        assertEquals(listOf(AgentLlmStreamEvent.Failure("Invalid API key")), events)
+    }
+
+    @Test
+    fun streamWithoutVisibleTextEmitsParseFailure() = runBlocking {
+        val ssePayload = """
+            event: ping
+            data: {"type":"ping"}
+
+            event: message_stop
+            data: {"type":"message_stop"}
+        """.trimIndent()
+
+        val client = mockJsonClient {
+            respond(
+                content = ssePayload,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString())
+            )
+        }
+
+        val events = AgentLlmNetworkHelper.streamChatCompletion(
+            config = AgentLlmConfig(
+                protocol = AgentLlmProtocol.Anthropic,
+                apiKey = "anthropic-key",
+                model = "claude-test"
+            ),
+            messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Hi")),
+            client = client
+        ).toList()
+
+        assertEquals(listOf(AgentLlmStreamEvent.Failure("Failed to parse LLM response.")), events)
+    }
+
+    @Test
+    fun streamRethrowsCancellation() {
+        val client = HttpClient(MockEngine) {
+            engine {
+                addHandler {
+                    respond("data: [DONE]\n\n")
+                }
+            }
+        }
+        client.requestPipeline.intercept(HttpRequestPipeline.Phases.Before) {
+            throw CancellationException("stream cancelled")
+        }
+
+        runBlocking {
+            assertFailsWith<CancellationException> {
+                AgentLlmNetworkHelper.streamChatCompletion(
+                    config = AgentLlmConfig(
+                        protocol = AgentLlmProtocol.Anthropic,
+                        apiKey = "anthropic-key",
+                        model = "claude-test"
+                    ),
+                    messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Hi")),
+                    client = client
+                ).toList()
+            }
+        }
     }
 
     @OptIn(ExperimentalSerializationApi::class)
