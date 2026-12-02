@@ -41,7 +41,7 @@ data class AgentConversation(
             return AgentConversation(
                 id = DEFAULT_AGENT_CONVERSATION_ID,
                 title = DEFAULT_AGENT_CONVERSATION_TITLE,
-                messages = listOf(AgentMessage.welcome()),
+                messages = emptyList(),
                 updatedAt = 0L
             )
         }
@@ -56,13 +56,13 @@ data class AgentModel(
     companion object {
         fun defaults(): List<AgentModel> {
             return listOf(
-                AgentModel(id = "fast", displayName = "Fast", llmModelId = "claude-haiku-4-5"),
+                AgentModel(id = "fast", displayName = "Fast", llmModelId = "claude-haiku-5-5"),
                 AgentModel(
                     id = DEFAULT_AGENT_MODEL_ID,
                     displayName = "Balanced",
-                    llmModelId = "claude-sonnet-4-6"
+                    llmModelId = "claude-sonnet-5-5"
                 ),
-                AgentModel(id = "deep", displayName = "Deep", llmModelId = "claude-opus-4-8")
+                AgentModel(id = "deep", displayName = "Deep", llmModelId = "claude-opus-5-5")
             )
         }
     }
@@ -74,19 +74,7 @@ data class AgentMessage(
     val content: String,
     val createdAt: Long,
     val status: AgentMessageStatus
-) {
-    companion object {
-        fun welcome(): AgentMessage {
-            return AgentMessage(
-                id = AGENT_WELCOME_MESSAGE_ID,
-                role = AgentRole.Assistant,
-                content = "Hi, I can help you organize ideas, answer questions, or draft something together.",
-                createdAt = 0L,
-                status = AgentMessageStatus.Sent
-            )
-        }
-    }
-}
+)
 
 enum class AgentRole {
     User,
@@ -164,7 +152,7 @@ class AgentViewModel(
         val conversation = AgentConversation(
             id = "agent-conversation-${nextConversationId++}",
             title = DEFAULT_AGENT_CONVERSATION_TITLE,
-            messages = listOf(AgentMessage.welcome()),
+            messages = emptyList(),
             updatedAt = TimeUtil.currentTimeMillis()
         )
         _uiState.update {
@@ -307,13 +295,12 @@ class AgentViewModel(
     }
 
     private fun List<AgentMessage>.toLlmMessages(): List<AgentLlmMessage> {
-        return filterNot { it.id == AGENT_WELCOME_MESSAGE_ID }
-            .map { message ->
-                AgentLlmMessage(
-                    role = message.role.toLlmRole(),
-                    content = message.content
-                )
-            }
+        return map { message ->
+            AgentLlmMessage(
+                role = message.role.toLlmRole(),
+                content = message.content
+            )
+        }
     }
 
     private fun AgentRole.toLlmRole(): AgentLlmRole {
@@ -352,7 +339,6 @@ class AgentViewModel(
 private const val DEFAULT_AGENT_CONVERSATION_ID = "agent-conversation-initial"
 private const val DEFAULT_AGENT_CONVERSATION_TITLE = "New Conversation"
 private const val DEFAULT_AGENT_MODEL_ID = "balanced"
-private const val AGENT_WELCOME_MESSAGE_ID = "welcome"
 private const val AGENT_LLM_API_KEY = ""
 private const val AGENT_LLM_BASE_URL = ""
 private const val AGENT_LLM_REQUEST_FAILED_MESSAGE = "LLM request failed."

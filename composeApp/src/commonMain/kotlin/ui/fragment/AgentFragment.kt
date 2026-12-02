@@ -48,6 +48,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -63,10 +64,13 @@ import ui.widget.BaseImmersiveScene
 import ui.widget.AutoSyncIndicator
 import zhoutools.composeapp.generated.resources.Res
 import zhoutools.composeapp.generated.resources.agent
+import zhoutools.composeapp.generated.resources.agent_empty_subtitle
+import zhoutools.composeapp.generated.resources.agent_empty_title
 import zhoutools.composeapp.generated.resources.agent_model
 import zhoutools.composeapp.generated.resources.agent_message_hint
 import zhoutools.composeapp.generated.resources.agent_new_chat
 import zhoutools.composeapp.generated.resources.ic_add
+import zhoutools.composeapp.generated.resources.ic_agent
 import zhoutools.composeapp.generated.resources.ic_arrow_down
 import zhoutools.composeapp.generated.resources.ic_menu
 import zhoutools.composeapp.generated.resources.ic_send
@@ -385,6 +389,11 @@ private fun ConversationHistoryItem(
 
 @Composable
 private fun ChatContent(messages: List<AgentMessage>, modifier: Modifier = Modifier) {
+    if (messages.isEmpty()) {
+        AgentEmptyGuide(modifier = modifier)
+        return
+    }
+
     val scrollState = rememberScrollState()
 
     LaunchedEffect(messages.size) {
@@ -405,6 +414,60 @@ private fun ChatContent(messages: List<AgentMessage>, modifier: Modifier = Modif
             MessageBubble(
                 text = message.content,
                 isUser = message.role == AgentRole.User
+            )
+        }
+    }
+}
+
+@Composable
+private fun AgentEmptyGuide(modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .widthIn(max = 360.dp)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(AppColors.Theme.copy(alpha = 0.14f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    painter = painterResource(Res.drawable.ic_agent),
+                    contentDescription = null,
+                    tint = AppColors.Theme,
+                    modifier = Modifier.size(28.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Text(
+                text = stringResource(Res.string.agent_empty_title),
+                color = Color.Black,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Text(
+                text = stringResource(Res.string.agent_empty_subtitle),
+                color = Color.Gray,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                textAlign = TextAlign.Center
             )
         }
     }

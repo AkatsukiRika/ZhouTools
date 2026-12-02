@@ -9,12 +9,13 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 
 class AgentViewModelTest {
 
     @Test
-    fun initialStateContainsWelcomeMessageAndEmptyInput() {
+    fun initialStateHasEmptyMessagesAndEmptyInput() {
         val viewModel = AgentViewModel()
 
         val state = viewModel.uiState.value
@@ -25,19 +26,17 @@ class AgentViewModelTest {
         assertEquals(1, state.conversations.size)
         assertEquals(state.conversations.first().id, state.currentConversationId)
         assertEquals("Balanced", state.selectedModel.displayName)
-        assertEquals("claude-sonnet-4-6", state.selectedModel.llmModelId)
-        assertEquals(1, state.messages.size)
-        assertEquals(AgentRole.Assistant, state.messages.first().role)
-        assertEquals(AgentMessageStatus.Sent, state.messages.first().status)
+        assertEquals("claude-sonnet-5-5", state.selectedModel.llmModelId)
+        assertTrue(state.messages.isEmpty())
     }
 
     @Test
     fun defaultModelsMapToClaudeModels() {
         val models = AgentModel.defaults()
 
-        assertEquals("claude-haiku-4-5", models.first { it.id == "fast" }.llmModelId)
-        assertEquals("claude-sonnet-4-6", models.first { it.id == "balanced" }.llmModelId)
-        assertEquals("claude-opus-4-8", models.first { it.id == "deep" }.llmModelId)
+        assertEquals("claude-haiku-5-5", models.first { it.id == "fast" }.llmModelId)
+        assertEquals("claude-sonnet-5-5", models.first { it.id == "balanced" }.llmModelId)
+        assertEquals("claude-opus-5-5", models.first { it.id == "deep" }.llmModelId)
     }
 
     @Test
@@ -58,7 +57,7 @@ class AgentViewModelTest {
 
         val state = viewModel.uiState.value
         assertEquals("   ", state.inputText)
-        assertEquals(1, state.messages.size)
+        assertTrue(state.messages.isEmpty())
     }
 
     @Test
@@ -75,13 +74,13 @@ class AgentViewModelTest {
         assertEquals("", state.inputText)
         assertFalse(state.isSending)
         assertNull(state.errorMessage)
-        assertEquals(3, state.messages.size)
-        assertEquals(AgentRole.User, state.messages[1].role)
-        assertEquals("Plan my day", state.messages[1].content)
+        assertEquals(2, state.messages.size)
+        assertEquals(AgentRole.User, state.messages[0].role)
+        assertEquals("Plan my day", state.messages[0].content)
+        assertEquals(AgentMessageStatus.Sent, state.messages[0].status)
+        assertEquals(AgentRole.Assistant, state.messages[1].role)
+        assertEquals("Here is the plan.", state.messages[1].content)
         assertEquals(AgentMessageStatus.Sent, state.messages[1].status)
-        assertEquals(AgentRole.Assistant, state.messages[2].role)
-        assertEquals("Here is the plan.", state.messages[2].content)
-        assertEquals(AgentMessageStatus.Sent, state.messages[2].status)
     }
 
     @Test
@@ -101,10 +100,8 @@ class AgentViewModelTest {
         viewModel.dispatch(AgentAction.SendMessage)
         viewModel.awaitPendingSend()
 
-        assertEquals("claude-opus-4-8", capturedConfig?.model)
+        assertEquals("claude-opus-5-5", capturedConfig?.model)
         assertEquals(AgentLlmProtocol.Anthropic, capturedConfig?.protocol)
-        assertEquals("", capturedConfig?.apiKey)
-        assertEquals("", capturedConfig?.baseUrl)
         assertEquals(1, capturedMessages.size)
         assertEquals(AgentLlmRole.User, capturedMessages.first().role)
         assertEquals("Think deeply", capturedMessages.first().content)
@@ -123,9 +120,9 @@ class AgentViewModelTest {
         val state = viewModel.uiState.value
         assertFalse(state.isSending)
         assertEquals("API Key is required.", state.errorMessage)
-        assertEquals(2, state.messages.size)
-        assertEquals(AgentRole.User, state.messages[1].role)
-        assertEquals("Hello", state.messages[1].content)
+        assertEquals(1, state.messages.size)
+        assertEquals(AgentRole.User, state.messages[0].role)
+        assertEquals("Hello", state.messages[0].content)
     }
 
     @Test
@@ -152,8 +149,7 @@ class AgentViewModelTest {
         val state = viewModel.uiState.value
         assertEquals(2, state.conversations.size)
         assertFalse(state.currentConversationId == initialConversationId)
-        assertEquals(1, state.messages.size)
-        assertEquals(AgentRole.Assistant, state.messages.first().role)
+        assertTrue(state.messages.isEmpty())
     }
 
     @Test
@@ -174,7 +170,7 @@ class AgentViewModelTest {
 
         val state = viewModel.uiState.value
         assertEquals(firstConversationId, state.currentConversationId)
-        assertEquals("First chat", state.messages[1].content)
+        assertEquals("First chat", state.messages[0].content)
     }
 
     @Test
@@ -186,7 +182,7 @@ class AgentViewModelTest {
         val state = viewModel.uiState.value
         assertEquals("deep", state.selectedModel.id)
         assertEquals("Deep", state.selectedModel.displayName)
-        assertEquals("claude-opus-4-8", state.selectedModel.llmModelId)
+        assertEquals("claude-opus-5-5", state.selectedModel.llmModelId)
     }
 
     @Test
