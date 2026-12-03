@@ -1,0 +1,302 @@
+package ui.widget.markdown
+
+import androidx.compose.ui.text.font.FontWeight
+import dev.snipme.highlights.model.BoldHighlight
+import dev.snipme.highlights.model.ColorHighlight
+import dev.snipme.highlights.model.PhraseLocation
+import dev.snipme.highlights.model.SyntaxLanguage
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import org.intellij.markdown.IElementType
+import org.intellij.markdown.MarkdownElementTypes
+import org.intellij.markdown.ast.ASTNode
+import org.intellij.markdown.flavours.gfm.GFMElementTypes
+import org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor
+import org.intellij.markdown.flavours.gfm.GFMTokenTypes
+import org.intellij.markdown.parser.MarkdownParser
+
+class MarkdownHelperTest {
+
+    private val parser = MarkdownParser(GFMFlavourDescriptor())
+
+    private fun findFirstNode(root: ASTNode, targetType: IElementType): ASTNode? {
+        if (root.type == targetType) return root
+        for (child in root.children) {
+            findFirstNode(child, targetType)?.let { return it }
+        }
+        return null
+    }
+
+    private fun collectNodes(root: ASTNode, targetType: IElementType, out: MutableList<ASTNode> = mutableListOf()): List<ASTNode> {
+        if (root.type == targetType) {
+            out.add(root)
+        }
+        for (child in root.children) {
+            collectNodes(child, targetType, out)
+        }
+        return out
+    }
+
+    @Test
+    fun normalizeHandlesBlankAndTrimLeadingOrTrailingEmptyLinesWhilePreservingCodeIndent() {
+        assertEquals("", MarkdownNormalizer.normalize("", isStreaming = false))
+        assertEquals("", MarkdownNormalizer.normalize("   \n\t\n  ", isStreaming = true))
+        assertEquals(
+            "# Title\n\nParagraph",
+            MarkdownNormalizer.normalize("\n\n# Title\n\nParagraph\n\n", isStreaming = false)
+        )
+        assertEquals(
+            "    indentedCode()",
+            MarkdownNormalizer.normalize("\n\n    indentedCode()\n", isStreaming = true)
+        )
+    }
+
+    @Test
+    fun normalizeConvertsCrLfAndLeavesClosedFenceUntouched() {
+        val raw = "Hello\r\n```kotlin\r\nval x = 1\r\n```"
+        val normalized = MarkdownNormalizer.normalize(raw, isStreaming = true)
+        assertEquals("Hello\n```kotlin\nval x = 1\n```", normalized)
+    }
+
+    @Test
+    fun normalizeAutoClosesUnclosedBacktickAndTildeFencesDuringStreamingOnly() {
+        val partialFenceHeader = "Here is code:\n```kotlin"
+        assertEquals(
+            "Here is code:\n```kotlin\n```",
+            MarkdownNormalizer.normalize(partialFenceHeader, isStreaming = true)
+        )
+        // Non-streaming mode leaves completed text untouched except trailing newline cleanup
+        assertEquals(
+            partialFenceHeader,
+            MarkdownNormalizer.normalize("$partialFenceHeader\n", isStreaming = false)
+        )
+
+        val partialFenceBody = "```python\ndef greet():\n    return 42"
+        assertEquals(
+            "```python\ndef greet():\n    return 42\n```",
+            MarkdownNormalizer.normalize(partialFenceBody, isStreaming = true)
+        )
+
+        val partialFourBacktick = "````markdown\n```kotlin\nval x = 1"
+        assertEquals(
+            "````markdown\n```kotlin\nval x = 1\n````",
+            MarkdownNormalizer.normalize(partialFourBacktick, isStreaming = true)
+        )
+
+        val partialTildeFence = "~~~sh\necho hi\n"
+        assertEquals(
+            "~~~sh\necho hi\n~~~",
+            MarkdownNormalizer.normalize(partialTildeFence, isStreaming = true)
+        )
+    }
+
+    @Test
+    fun normalizeDoesNotTreatInlineTripleBackticksAsUnclosedFence() {
+        val inlineTriple = "```inline code```"
+        assertEquals(
+            inlineTriple,
+            MarkdownNormalizer.normalize(inlineTriple, isStreaming = true)
+        )
+    }
+
+    @Test
+    fun normalizeAutoClosesBlockQuoteAndNestedBlockQuoteCodeFenceDuringStreaming() {
+        val quotedFence = "> Example:\n> ```kotlin\n> val x = 1"
+        assertEquals(
+            "> Example:\n> ```kotlin\n> val x = 1\n> ```",
+            MarkdownNormalizer.normalize(quotedFence, isStreaming = true)
+        )
+
+        val nestedQuotedFence = "> > ```py\n> > x = 1"
+        assertEquals(
+            "> > ```py\n> > x = 1\n> > ```",
+            MarkdownNormalizer.normalize(nestedQuotedFence, isStreaming = true)
+        )
+    }
+
+    @Test
+    fun extractFencedCodeHandlesClosedUnclosedBlankLinesIndentedAndNestedListFences() {
+        // 1. Standard fenced block with language and inner blank line
+        val md1 = "```kotlin\nfun main() {\n    val x = 1\n\n    println(x)\n}\n```"
+        val node1 = checkNotNull(findFirstNode(parser.buildMarkdownTreeFromString(md1), MarkdownElementTypes.CODE_FENCE))
+        val extracted1 = MarkdownCodeHelper.extractFencedCode(md1, node1)
+        assertEquals("kotlin", extracted1.language)
+        assertEquals("fun main() {\n    val x = 1\n\n    println(x)\n}", extracted1.code)
+
+        // 2. Fenced block without language and intentional first-line indentation
+        val md2 = "```\n    indentedFirstLine()\nsecondLine()\n```"
+        val node2 = checkNotNull(findFirstNode(parser.buildMarkdownTreeFromString(md2), MarkdownElementTypes.CODE_FENCE))
+        val extracted2 = MarkdownCodeHelper.extractFencedCode(md2, node2)
+        assertNull(extracted2.language)
+        assertEquals("    indentedFirstLine()\nsecondLine()", extracted2.code)
+
+        // 3. Unclosed fenced block (e.g. failed mid-stream without normalizer)
+        val md3 = "```py title=\"demo.py\"\nx = 1\ny = 2"
+        val node3 = checkNotNull(findFirstNode(parser.buildMarkdownTreeFromString(md3), MarkdownElementTypes.CODE_FENCE))
+        val extracted3 = MarkdownCodeHelper.extractFencedCode(md3, node3)
+        assertEquals("py", extracted3.language)
+        assertEquals("x = 1\ny = 2", extracted3.code)
+
+        // 4. Single-line fence header with no newline yet
+        val mdSingleHeader = "```rust"
+        val nodeSingle = checkNotNull(findFirstNode(parser.buildMarkdownTreeFromString(mdSingleHeader), MarkdownElementTypes.CODE_FENCE))
+        val extractedSingle = MarkdownCodeHelper.extractFencedCode(mdSingleHeader, nodeSingle)
+        assertEquals("rust", extractedSingle.language)
+        assertEquals("", extractedSingle.code)
+
+        // 5. Empty fenced block
+        val md4 = "```ts\n```"
+        val node4 = checkNotNull(findFirstNode(parser.buildMarkdownTreeFromString(md4), MarkdownElementTypes.CODE_FENCE))
+        val extracted4 = MarkdownCodeHelper.extractFencedCode(md4, node4)
+        assertEquals("ts", extracted4.language)
+        assertEquals("", extracted4.code)
+
+        // 6. Fenced block inside a list item (2-space fence indent stripped, inner 4-space indent preserved)
+        val md5 = "- Step:\n  ```kotlin\n  val a = 1\n      val b = 2\n  ```"
+        val node5 = checkNotNull(findFirstNode(parser.buildMarkdownTreeFromString(md5), MarkdownElementTypes.CODE_FENCE))
+        val extracted5 = MarkdownCodeHelper.extractFencedCode(md5, node5)
+        assertEquals("kotlin", extracted5.language)
+        assertEquals("val a = 1\n    val b = 2", extracted5.code)
+    }
+
+    @Test
+    fun extractIndentedCodeStripsFourColumnMarkerPrefixAndPreservesExtraIndentation() {
+        val md = "Paragraph\n\n    val a = 1\n        val b = 2\n"
+        val node = checkNotNull(findFirstNode(parser.buildMarkdownTreeFromString(md), MarkdownElementTypes.CODE_BLOCK))
+        val extracted = MarkdownCodeHelper.extractIndentedCode(md, node)
+        assertNull(extracted.language)
+        assertEquals("val a = 1\n    val b = 2", extracted.code)
+
+        val extraIndentedMd = "Paragraph\n\n      twoExtraSpaces()\n"
+        val extraNode = checkNotNull(findFirstNode(parser.buildMarkdownTreeFromString(extraIndentedMd), MarkdownElementTypes.CODE_BLOCK))
+        assertEquals("  twoExtraSpaces()", MarkdownCodeHelper.extractIndentedCode(extraIndentedMd, extraNode).code)
+
+        val tabIndentedMd = "Paragraph\n\n\tval x = 1\n\t\tval y = 2\n"
+        val tabNode = checkNotNull(findFirstNode(parser.buildMarkdownTreeFromString(tabIndentedMd), MarkdownElementTypes.CODE_BLOCK))
+        assertEquals("val x = 1\n\tval y = 2", MarkdownCodeHelper.extractIndentedCode(tabIndentedMd, tabNode).code)
+    }
+
+    @Test
+    fun applySyntaxHighlightsClampsBoundsSafely() {
+        val code = "val x = 1"
+        val annotated = MarkdownCodeHelper.applySyntaxHighlights(
+            code = code,
+            highlights = listOf(
+                BoldHighlight(PhraseLocation(0, 3)),
+                ColorHighlight(PhraseLocation(-5, 100), rgb = 0xFF5500),
+                BoldHighlight(PhraseLocation(8, 4)) // inverted range ignored safely
+            )
+        )
+        assertEquals(code, annotated.text)
+        assertEquals(2, annotated.spanStyles.size)
+        assertEquals(FontWeight.Bold, annotated.spanStyles[0].item.fontWeight)
+        assertEquals(0, annotated.spanStyles[0].start)
+        assertEquals(3, annotated.spanStyles[0].end)
+        assertEquals(0, annotated.spanStyles[1].start)
+        assertEquals(code.length, annotated.spanStyles[1].end)
+    }
+
+    @Test
+    fun resolveSyntaxLanguageMapsCommonAliases() {
+        assertEquals(SyntaxLanguage.KOTLIN, MarkdownCodeHelper.resolveSyntaxLanguage("kt"))
+        assertEquals(SyntaxLanguage.KOTLIN, MarkdownCodeHelper.resolveSyntaxLanguage("Kotlin title=\"A.kt\""))
+        assertEquals(SyntaxLanguage.PYTHON, MarkdownCodeHelper.resolveSyntaxLanguage("py"))
+        assertEquals(SyntaxLanguage.TYPESCRIPT, MarkdownCodeHelper.resolveSyntaxLanguage("tsx"))
+        assertEquals(SyntaxLanguage.JAVASCRIPT, MarkdownCodeHelper.resolveSyntaxLanguage("jsx"))
+        assertEquals(SyntaxLanguage.SHELL, MarkdownCodeHelper.resolveSyntaxLanguage("bash"))
+        assertEquals(SyntaxLanguage.SHELL, MarkdownCodeHelper.resolveSyntaxLanguage("zsh"))
+        assertEquals(SyntaxLanguage.CPP, MarkdownCodeHelper.resolveSyntaxLanguage("c++"))
+        assertEquals(SyntaxLanguage.CSHARP, MarkdownCodeHelper.resolveSyntaxLanguage("c#"))
+        assertEquals(SyntaxLanguage.RUST, MarkdownCodeHelper.resolveSyntaxLanguage("rs"))
+        assertEquals(SyntaxLanguage.GO, MarkdownCodeHelper.resolveSyntaxLanguage("golang"))
+        assertNull(MarkdownCodeHelper.resolveSyntaxLanguage(null))
+        assertNull(MarkdownCodeHelper.resolveSyntaxLanguage("   "))
+        assertEquals("code", MarkdownCodeHelper.displayLanguageLabel(null))
+        assertEquals("kotlin", MarkdownCodeHelper.displayLanguageLabel("Kotlin"))
+    }
+
+    @Test
+    fun sanitizeExternalUriAllowsSafeWebLinksAndBlocksUnsafeOrRelativeTargets() {
+        assertEquals("https://kotlinlang.org/docs", MarkdownLinkHelper.sanitizeExternalUri("  https://kotlinlang.org/docs "))
+        assertEquals("http://example.com", MarkdownLinkHelper.sanitizeExternalUri("http://example.com"))
+        assertEquals("mailto:dev@example.com", MarkdownLinkHelper.sanitizeExternalUri("mailto:dev@example.com"))
+        assertEquals("tel:+8613800138000", MarkdownLinkHelper.sanitizeExternalUri("tel:+8613800138000"))
+        assertEquals("https://www.jetbrains.com", MarkdownLinkHelper.sanitizeExternalUri("www.jetbrains.com"))
+
+        assertNull(MarkdownLinkHelper.sanitizeExternalUri(""))
+        assertNull(MarkdownLinkHelper.sanitizeExternalUri("   "))
+        assertNull(MarkdownLinkHelper.sanitizeExternalUri("#section-1"))
+        assertNull(MarkdownLinkHelper.sanitizeExternalUri("javascript:alert(1)"))
+        assertNull(MarkdownLinkHelper.sanitizeExternalUri("JAVASCRIPT:void(0)"))
+        assertNull(MarkdownLinkHelper.sanitizeExternalUri("data:text/html,<script>alert(1)</script>"))
+        assertNull(MarkdownLinkHelper.sanitizeExternalUri("file:///etc/passwd"))
+        assertNull(MarkdownLinkHelper.sanitizeExternalUri("composeApp/src/commonMain/App.kt"))
+    }
+
+    @Test
+    fun extractImageReferenceExtractsAltLabelAndSanitizesUrl() {
+        val mdWithAlt = "![架构示意图](https://example.com/arch.png)"
+        val imageNode1 = checkNotNull(findFirstNode(parser.buildMarkdownTreeFromString(mdWithAlt), MarkdownElementTypes.IMAGE))
+        val ref1 = MarkdownLinkHelper.extractImageReference(mdWithAlt, imageNode1)
+        assertEquals("[Image: 架构示意图]", ref1.label)
+        assertEquals("https://example.com/arch.png", ref1.sanitizedDestination)
+
+        val mdLocalEmptyAlt = "![](local/diagram.svg)"
+        val imageNode2 = checkNotNull(findFirstNode(parser.buildMarkdownTreeFromString(mdLocalEmptyAlt), MarkdownElementTypes.IMAGE))
+        val ref2 = MarkdownLinkHelper.extractImageReference(mdLocalEmptyAlt, imageNode2)
+        assertEquals("[Image]", ref2.label)
+        assertNull(ref2.sanitizedDestination)
+    }
+
+    @Test
+    fun gfmParserHandlesRichAgentMarkdownAndStreamingChunksEndToEnd() {
+        val fullAgentReply = """
+            # 方案概览
+
+            我们可以使用 **Compose Multiplatform** 搭配 *GFM* 与 ~~旧纯文本~~ `MarkdownRenderer`：
+
+            - [x] 支持标题与段落
+            - [X] 支持大写复选框
+            - [ ] 待拓展功能
+
+            > 提示：访问 [Kotlin 官网](https://kotlinlang.org) 查看文档。
+
+            | 模块 | 职责 |
+            | --- | --- |
+            | `MarkdownNormalizer` | 流式围栏补全 |
+            | `MarkdownRenderer` | UI 渲染 |
+
+            ---
+
+            ```kotlin
+            fun render(text: String) = println(text)
+            ```
+        """.trimIndent()
+
+        // Simulate token-by-token / chunk-by-chunk streaming through normalizer + GFM parser
+        var pos = 5
+        while (pos < fullAgentReply.length) {
+            val partial = fullAgentReply.substring(0, pos)
+            val normalizedPartial = MarkdownNormalizer.normalize(partial, isStreaming = true)
+            val partialTree = parser.buildMarkdownTreeFromString(normalizedPartial)
+            assertTrue(partialTree.children.isNotEmpty())
+            pos += 17
+        }
+
+        val finalNormalized = MarkdownNormalizer.normalize(fullAgentReply, isStreaming = false)
+        val tree = parser.buildMarkdownTreeFromString(finalNormalized)
+        assertNotNull(findFirstNode(tree, MarkdownElementTypes.ATX_1))
+        assertNotNull(findFirstNode(tree, MarkdownElementTypes.STRONG))
+        assertNotNull(findFirstNode(tree, MarkdownElementTypes.EMPH))
+        assertNotNull(findFirstNode(tree, GFMElementTypes.STRIKETHROUGH))
+        assertNotNull(findFirstNode(tree, MarkdownElementTypes.CODE_SPAN))
+        assertNotNull(findFirstNode(tree, MarkdownElementTypes.INLINE_LINK))
+        assertNotNull(findFirstNode(tree, MarkdownElementTypes.BLOCK_QUOTE))
+        assertNotNull(findFirstNode(tree, GFMElementTypes.TABLE))
+        assertNotNull(findFirstNode(tree, MarkdownElementTypes.CODE_FENCE))
+        assertEquals(3, collectNodes(tree, GFMTokenTypes.CHECK_BOX).size)
+    }
+}

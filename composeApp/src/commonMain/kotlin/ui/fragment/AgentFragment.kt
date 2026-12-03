@@ -73,8 +73,11 @@ import global.AppColors
 import hideSoftwareKeyboard
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
+import setClipboardContent
 import ui.widget.AutoSyncIndicator
 import ui.widget.BaseImmersiveScene
+import ui.widget.markdown.MarkdownRenderer
+import ui.widget.markdown.MarkdownStyle
 import zhoutools.composeapp.generated.resources.Res
 import zhoutools.composeapp.generated.resources.agent
 import zhoutools.composeapp.generated.resources.agent_empty_subtitle
@@ -479,7 +482,10 @@ private fun ChatContent(
                 }
 
                 else -> {
-                    AssistantMessageText(text = message.content)
+                    AssistantMessageText(
+                        text = message.content,
+                        isStreaming = message.status != AgentMessageStatus.Sent
+                    )
                 }
             }
         }
@@ -629,12 +635,24 @@ private fun UserMessageBubble(text: String) {
 }
 
 @Composable
-private fun AssistantMessageText(text: String) {
-    Text(
-        text = text,
-        color = Color.Black,
-        fontSize = 15.sp,
-        lineHeight = 22.sp,
+private fun AssistantMessageText(
+    text: String,
+    isStreaming: Boolean
+) {
+    val markdownStyle = remember {
+        MarkdownStyle(
+            textColor = Color.Black,
+            accentColor = AppColors.Theme,
+            quoteStripeColor = AppColors.Theme,
+            codeBackgroundColor = AppColors.DarkBackground
+        )
+    }
+
+    MarkdownRenderer(
+        markdown = text,
+        isStreaming = isStreaming,
+        style = markdownStyle,
+        onCopyCode = ::setClipboardContent,
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 2.dp)

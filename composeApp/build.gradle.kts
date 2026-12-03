@@ -68,6 +68,9 @@ kotlin {
             implementation(project(":kotStore"))
             // Firebase Lib
             implementation(project(":lib-firebase"))
+            // Markdown
+            implementation(libs.markdown.renderer)
+            implementation(libs.highlights)
         }
         commonTest.dependencies {
             implementation(libs.kotlin.test)
