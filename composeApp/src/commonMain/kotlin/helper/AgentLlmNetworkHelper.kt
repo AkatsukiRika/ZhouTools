@@ -88,14 +88,13 @@ object AgentLlmNetworkHelper {
     private const val ANTHROPIC_VERSION = "2023-06-01"
     private const val REQUEST_FAILURE_MESSAGE = "LLM request failed."
     private const val PARSE_FAILURE_MESSAGE = "Failed to parse LLM response."
-    private const val REQUEST_TIMEOUT_MILLIS = 300_000L
     private const val CONNECT_TIMEOUT_MILLIS = 30_000L
-    private const val SOCKET_TIMEOUT_MILLIS = 120_000L
+    private const val SOCKET_TIMEOUT_MILLIS = 180_000L
 
     @OptIn(ExperimentalSerializationApi::class)
     private val httpClient = HttpClient {
         install(HttpTimeout) {
-            requestTimeoutMillis = REQUEST_TIMEOUT_MILLIS
+            requestTimeoutMillis = HttpTimeout.INFINITE_TIMEOUT_MS
             connectTimeoutMillis = CONNECT_TIMEOUT_MILLIS
             socketTimeoutMillis = SOCKET_TIMEOUT_MILLIS
         }
@@ -530,4 +529,4 @@ object AgentLlmNetworkHelper {
     }
 }
 
-private const val DEFAULT_MAX_TOKENS = 1024
+private const val DEFAULT_MAX_TOKENS = 32_000

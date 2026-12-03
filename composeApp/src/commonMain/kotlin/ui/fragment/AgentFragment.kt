@@ -463,19 +463,24 @@ private fun ChatContent(
         state = listState,
         modifier = modifier.fillMaxWidth(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         items(
             items = messages,
             key = { it.id }
         ) { message ->
-            if (message.isThinkingPlaceholder) {
-                ThinkingBubble()
-            } else {
-                MessageBubble(
-                    text = message.content,
-                    isUser = message.role == AgentRole.User
-                )
+            when {
+                message.isThinkingPlaceholder -> {
+                    ThinkingIndicator()
+                }
+
+                message.role == AgentRole.User -> {
+                    UserMessageBubble(text = message.content)
+                }
+
+                else -> {
+                    AssistantMessageText(text = message.content)
+                }
             }
         }
     }
@@ -553,53 +558,70 @@ private fun AgentEmptyGuide(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun ThinkingBubble() {
+private fun ThinkingIndicator() {
     val transition = rememberInfiniteTransition()
 
     Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.Start
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            repeat(3) { index ->
+                val alpha by transition.animateFloat(
+                    initialValue = 0.28f,
+                    targetValue = 1f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(
+                            durationMillis = 600,
+                            delayMillis = index * 160,
+                            easing = LinearEasing
+                        ),
+                        repeatMode = RepeatMode.Reverse
+                    )
+                )
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .alpha(alpha)
+                        .clip(CircleShape)
+                        .background(AppColors.Theme)
+                )
+            }
+        }
+
+        Text(
+            text = stringResource(Res.string.agent_thinking),
+            color = Color.Gray,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium,
+            lineHeight = 20.sp
+        )
+    }
+}
+
+@Composable
+private fun UserMessageBubble(text: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.End
+    ) {
+        Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(18.dp))
-                .background(Color.White)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .background(AppColors.Theme)
+                .padding(horizontal = 14.dp, vertical = 12.dp)
+                .widthIn(max = 280.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                repeat(3) { index ->
-                    val alpha by transition.animateFloat(
-                        initialValue = 0.28f,
-                        targetValue = 1f,
-                        animationSpec = infiniteRepeatable(
-                            animation = tween(
-                                durationMillis = 600,
-                                delayMillis = index * 160,
-                                easing = LinearEasing
-                            ),
-                            repeatMode = RepeatMode.Reverse
-                        )
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .alpha(alpha)
-                            .clip(CircleShape)
-                            .background(AppColors.Theme)
-                    )
-                }
-            }
-
             Text(
-                text = stringResource(Res.string.agent_thinking),
-                color = Color.Gray,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
+                text = text,
+                color = Color.White,
+                fontSize = 15.sp,
                 lineHeight = 20.sp
             )
         }
@@ -607,26 +629,16 @@ private fun ThinkingBubble() {
 }
 
 @Composable
-private fun MessageBubble(text: String, isUser: Boolean) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
-    ) {
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(18.dp))
-                .background(if (isUser) AppColors.Theme else Color.White)
-                .padding(horizontal = 14.dp, vertical = 12.dp)
-                .widthIn(max = 280.dp)
-        ) {
-            Text(
-                text = text,
-                color = if (isUser) Color.White else Color.Black,
-                fontSize = 15.sp,
-                lineHeight = 20.sp
-            )
-        }
-    }
+private fun AssistantMessageText(text: String) {
+    Text(
+        text = text,
+        color = Color.Black,
+        fontSize = 15.sp,
+        lineHeight = 22.sp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+    )
 }
 
 @Composable

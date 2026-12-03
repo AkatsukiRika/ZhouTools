@@ -139,6 +139,7 @@ class AgentLlmNetworkHelperTest {
         )
 
         assertEquals("https://anthropic.example/v1/messages", request.url)
+        assertEquals("32000", request.body["max_tokens"]?.jsonPrimitive?.content)
     }
 
     @Test
