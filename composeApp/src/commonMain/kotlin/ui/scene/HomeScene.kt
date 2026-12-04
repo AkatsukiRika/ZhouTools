@@ -157,7 +157,10 @@ fun HomeScene(navController: NavHostController) {
                     TabConstants.TAB_MEMO -> MemoFragment(navController)
                     TabConstants.TAB_SCHEDULE -> ScheduleFragment(navController)
                     TabConstants.TAB_DEPOSIT -> DepositFragment(navController)
-                    TabConstants.TAB_AGENT -> AgentFragment(navController)
+                    TabConstants.TAB_AGENT -> AgentFragment(
+                        navController = navController,
+                        showSnackbar = ::showSnackbar
+                    )
                     else -> TimeCardFragment(
                         modifier = Modifier.fillMaxSize(),
                         navController

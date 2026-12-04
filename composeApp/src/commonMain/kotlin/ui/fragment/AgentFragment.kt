@@ -12,9 +12,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +31,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -45,6 +50,7 @@ import androidx.compose.material.Icon
 import androidx.compose.material.Text
 import androidx.compose.material.TextField
 import androidx.compose.material.TextFieldDefaults
+import androidx.compose.material.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -59,12 +65,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
 import constant.TabConstants
@@ -86,6 +95,8 @@ import zhoutools.composeapp.generated.resources.agent_message_hint
 import zhoutools.composeapp.generated.resources.agent_model
 import zhoutools.composeapp.generated.resources.agent_new_chat
 import zhoutools.composeapp.generated.resources.agent_thinking
+import zhoutools.composeapp.generated.resources.copied
+import zhoutools.composeapp.generated.resources.copy
 import zhoutools.composeapp.generated.resources.ic_add
 import zhoutools.composeapp.generated.resources.ic_agent
 import zhoutools.composeapp.generated.resources.ic_arrow_down
@@ -93,9 +104,13 @@ import zhoutools.composeapp.generated.resources.ic_menu
 import zhoutools.composeapp.generated.resources.ic_send
 
 @Composable
-fun AgentFragment(navController: NavHostController) {
+fun AgentFragment(
+    navController: NavHostController,
+    showSnackbar: (String) -> Unit = {}
+) {
     val viewModel = viewModel { AgentViewModel() }
     val state by viewModel.uiState.collectAsState()
+    val copiedMessage = stringResource(Res.string.copied)
     var showDrawerOverlay by remember { mutableStateOf(false) }
     val drawerVisibleState = remember { MutableTransitionState(false) }
 
@@ -146,6 +161,10 @@ fun AgentFragment(navController: NavHostController) {
                 ChatContent(
                     conversationId = state.currentConversationId,
                     messages = state.messages,
+                    onCopyMessage = { content ->
+                        setClipboardContent(content)
+                        showSnackbar(copiedMessage)
+                    },
                     modifier = Modifier.weight(1f)
                 )
 
@@ -412,6 +431,7 @@ private fun ConversationHistoryItem(
 private fun ChatContent(
     conversationId: String,
     messages: List<AgentMessage>,
+    onCopyMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     if (messages.isEmpty()) {
@@ -465,7 +485,7 @@ private fun ChatContent(
     LazyColumn(
         state = listState,
         modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        contentPadding = PaddingValues(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         items(
@@ -478,13 +498,17 @@ private fun ChatContent(
                 }
 
                 message.role == AgentRole.User -> {
-                    UserMessageBubble(text = message.content)
+                    UserMessageBubble(
+                        text = message.content,
+                        onCopy = onCopyMessage
+                    )
                 }
 
                 else -> {
                     AssistantMessageText(
                         text = message.content,
-                        isStreaming = message.status != AgentMessageStatus.Sent
+                        isStreaming = message.status != AgentMessageStatus.Sent,
+                        onCopy = onCopyMessage
                     )
                 }
             }
@@ -570,7 +594,7 @@ private fun ThinkingIndicator() {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
+            .padding(horizontal = 16.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -611,33 +635,77 @@ private fun ThinkingIndicator() {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun UserMessageBubble(text: String) {
+private fun UserMessageBubble(
+    text: String,
+    onCopy: (String) -> Unit
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    var menuExpanded by remember { mutableStateOf(false) }
+    var pressOffset by remember { mutableStateOf(Offset.Zero) }
+
+    LaunchedEffect(interactionSource) {
+        interactionSource.interactions.collect { interaction ->
+            if (interaction is PressInteraction.Press) {
+                pressOffset = interaction.pressPosition
+            }
+        }
+    }
+
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
         horizontalArrangement = Arrangement.End
     ) {
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(18.dp))
-                .background(AppColors.Theme)
-                .padding(horizontal = 14.dp, vertical = 12.dp)
-                .widthIn(max = 280.dp)
-        ) {
-            Text(
-                text = text,
-                color = Color.White,
-                fontSize = 15.sp,
-                lineHeight = 20.sp
-            )
+        Box {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(AppColors.Theme)
+                    .combinedClickable(
+                        enabled = text.isNotBlank(),
+                        interactionSource = interactionSource,
+                        indication = ripple(color = Color.White),
+                        onClick = { hideSoftwareKeyboard() },
+                        onLongClick = { menuExpanded = true }
+                    )
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                    .widthIn(max = 280.dp)
+            ) {
+                Text(
+                    text = text,
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    lineHeight = 20.sp
+                )
+            }
+
+            Box(
+                modifier = Modifier.offset {
+                    IntOffset(
+                        x = pressOffset.x.roundToInt(),
+                        y = pressOffset.y.roundToInt()
+                    )
+                }
+            ) {
+                MessageContextMenu(
+                    expanded = menuExpanded,
+                    onDismissRequest = { menuExpanded = false },
+                    onCopy = { onCopy(text) }
+                )
+            }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AssistantMessageText(
     text: String,
-    isStreaming: Boolean
+    isStreaming: Boolean,
+    onCopy: (String) -> Unit
 ) {
     val markdownStyle = remember {
         MarkdownStyle(
@@ -647,16 +715,80 @@ private fun AssistantMessageText(
             codeBackgroundColor = AppColors.DarkBackground
         )
     }
+    val interactionSource = remember { MutableInteractionSource() }
+    var menuExpanded by remember { mutableStateOf(false) }
+    var pressOffset by remember { mutableStateOf(Offset.Zero) }
 
-    MarkdownRenderer(
-        markdown = text,
-        isStreaming = isStreaming,
-        style = markdownStyle,
-        onCopyCode = ::setClipboardContent,
+    LaunchedEffect(interactionSource) {
+        interactionSource.interactions.collect { interaction ->
+            if (interaction is PressInteraction.Press) {
+                pressOffset = interaction.pressPosition
+            }
+        }
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 2.dp)
-    )
+            .combinedClickable(
+                enabled = text.isNotBlank(),
+                interactionSource = interactionSource,
+                indication = ripple(),
+                onClick = { hideSoftwareKeyboard() },
+                onLongClick = { menuExpanded = true }
+            )
+    ) {
+        MarkdownRenderer(
+            markdown = text,
+            isStreaming = isStreaming,
+            style = markdownStyle,
+            onCopyCode = ::setClipboardContent,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+        )
+
+        Box(
+            modifier = Modifier.offset {
+                IntOffset(
+                    x = pressOffset.x.roundToInt(),
+                    y = pressOffset.y.roundToInt()
+                )
+            }
+        ) {
+            MessageContextMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                onCopy = { onCopy(text) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun MessageContextMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    onCopy: () -> Unit
+) {
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest
+    ) {
+        DropdownMenuItem(
+            onClick = {
+                onDismissRequest()
+                onCopy()
+            }
+        ) {
+            Text(
+                text = stringResource(Res.string.copy),
+                color = Color.Black,
+                fontSize = 14.sp
+            )
+        }
+    }
 }
 
 @Composable
