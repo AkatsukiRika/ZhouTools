@@ -299,4 +299,125 @@ class MarkdownHelperTest {
         assertNotNull(findFirstNode(tree, MarkdownElementTypes.CODE_FENCE))
         assertEquals(3, collectNodes(tree, GFMTokenTypes.CHECK_BOX).size)
     }
+
+    @Test
+    fun normalizePreservesListFenceIndentationAndIgnoresFourSpaceInnerFenceContent() {
+        // 1. Indented code fence inside an ordered list stays inside the list during streaming
+        val streamingListFence = "1. 定义节点：\n   ```rust\n   struct Node<T> {\n       elem: T,"
+        val normalizedListFence = MarkdownNormalizer.normalize(streamingListFence, isStreaming = true)
+        assertEquals("$streamingListFence\n   ```", normalizedListFence)
+
+        val listTree = parser.buildMarkdownTreeFromString(normalizedListFence)
+        val orderedList = checkNotNull(findFirstNode(listTree, MarkdownElementTypes.ORDERED_LIST))
+        val nestedFence = checkNotNull(findFirstNode(orderedList, MarkdownElementTypes.CODE_FENCE))
+        val extractedNested = MarkdownCodeHelper.extractFencedCode(normalizedListFence, nestedFence)
+        assertEquals("rust", extractedNested.language)
+        assertEquals("struct Node<T> {\n    elem: T,", extractedNested.code)
+
+        // 2. 4-space indented triple backticks inside a top-level code block are code content, not a closing fence
+        val fenceWithInnerBackticks = "```rust\nfn demo() {\n    ```\n    let x = 1;"
+        val normalizedInner = MarkdownNormalizer.normalize(fenceWithInnerBackticks, isStreaming = true)
+        assertEquals("$fenceWithInnerBackticks\n```", normalizedInner)
+
+        val innerTree = parser.buildMarkdownTreeFromString(normalizedInner)
+        val fences = collectNodes(innerTree, MarkdownElementTypes.CODE_FENCE)
+        assertEquals(1, fences.size)
+        assertEquals("fn demo() {\n    ```\n    let x = 1;", MarkdownCodeHelper.extractFencedCode(normalizedInner, fences.single()).code)
+    }
+
+    @Test
+    fun streamingRustLinkedListReplyKeepsProseOutsideCodeBlocksAcrossAllChunks() {
+        val rustLinkedListReply = """
+            下面是一个用 Rust 实现的**单向链表**，包含常用操作：头插、尾插、头删、查看、反转、迭代器等。
+
+            ```rust
+            /// 链表节点
+            struct Node<T> {
+                elem: T,
+                next: Option<Box<Node<T>>>,
+            }
+
+            pub struct LinkedList<T> {
+                head: Option<Box<Node<T>>>,
+                len: usize,
+            }
+
+            impl<T> LinkedList<T> {
+                pub fn new() -> Self {
+                    LinkedList { head: None, len: 0 }
+                }
+
+                pub fn pop_front(&mut self) -> Option<T> {
+                    self.head.take().map(|node| {
+                        self.head = node.next;
+                        self.len -= 1;
+                        node.elem
+                    })
+                }
+            }
+            ```
+
+            运行结果：
+
+            ```
+            长度: 3
+            链表: 1 2 3
+            是否为空: true
+            ```
+
+            要点说明：
+
+            1. `Option<Box<Node<T>>>`：Rust 中表示链表指针的惯用方式，`None` 代表链表结尾。
+            2. `take()`：取出 `Option` 中的值并留下 `None`，在不违反所有权规则的情况下移动节点。
+            3. 如需 O(1) 尾插，可维护尾指针（需要 `unsafe` 或使用 `Rc<RefCell<>>`）。
+        """.trimIndent()
+
+        var step = 1
+        while (step <= rustLinkedListReply.length) {
+            val partial = rustLinkedListReply.substring(0, step)
+            val isStreaming = step < rustLinkedListReply.length
+            val normalized = MarkdownNormalizer.normalize(partial, isStreaming = isStreaming)
+            val tree = parser.buildMarkdownTreeFromString(normalized)
+            val fences = collectNodes(tree, MarkdownElementTypes.CODE_FENCE)
+            assertTrue(fences.size <= 2, "Expected at most 2 code blocks at step=$step, got ${fences.size}")
+            fences.forEach { fenceNode ->
+                val code = MarkdownCodeHelper.extractFencedCode(normalized, fenceNode).code
+                assertTrue("下面是一个用 Rust" !in code, "Intro prose leaked into code block at step=$step")
+                assertTrue("要点说明" !in code, "Trailing notes leaked into code block at step=$step")
+                assertTrue("```rust" !in code, "Fence header leaked into code block at step=$step")
+            }
+            step += 7
+        }
+    }
+
+    @Test
+    fun extendHighlightedCodePreservesPrefixSpansDuringStreamingAndResetsOnMismatch() {
+        val baseCode = "pub fn new()"
+        val highlightedBase = MarkdownCodeHelper.applySyntaxHighlights(
+            code = baseCode,
+            highlights = listOf(
+                BoldHighlight(PhraseLocation(0, 3)),
+                ColorHighlight(PhraseLocation(4, 6), rgb = 0xCC7832)
+            )
+        )
+
+        val extended = MarkdownCodeHelper.extendHighlightedCode(
+            previous = highlightedBase,
+            newCode = "pub fn new() -> Self {\n    Self\n}"
+        )
+        assertEquals("pub fn new() -> Self {\n    Self\n}", extended.text)
+        assertEquals(2, extended.spanStyles.size)
+        assertEquals(0, extended.spanStyles[0].start)
+        assertEquals(3, extended.spanStyles[0].end)
+        assertEquals(4, extended.spanStyles[1].start)
+        assertEquals(6, extended.spanStyles[1].end)
+
+        // Unrelated replacement resets spans cleanly
+        val replaced = MarkdownCodeHelper.extendHighlightedCode(
+            previous = highlightedBase,
+            newCode = "长度: 3"
+        )
+        assertEquals("长度: 3", replaced.text)
+        assertTrue(replaced.spanStyles.isEmpty())
+    }
 }

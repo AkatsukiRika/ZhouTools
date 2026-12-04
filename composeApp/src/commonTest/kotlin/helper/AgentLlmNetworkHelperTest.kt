@@ -664,6 +664,243 @@ class AgentLlmNetworkHelperTest {
         }
     }
 
+    @Test
+    fun streamAnthropicRepeatedMessageStartSnapshotReplaysDeduplicatesAndRecoversTail() = runBlocking {
+        // Reproduces the exact proxy gateway bug seen on long Rust linked-list replies:
+        // multiple `message_start` + `content_block_start(index=K)` segments replay cumulative
+        // prefixes mid-code-fence, include dropped-chunk odd segments, and finish with a tail suffix.
+        val intro = "下面是一个用 Rust 实现的**单向链表**，包含常用操作：头插、尾插、头删、反转。\n\n"
+        val rustFenceOpen = "```rust\nstruct Node<T> {\n    elem: T,\n    next: Option<Box<Node<T>>>,\n}\n"
+        val rustMid = "impl<T> LinkedList<T> {\n    pub fn pop_front(&mut self) -> Option<T> {\n        self."
+        val rustClose = "head.take().map(|node| node.elem)\n    }\n}\n```\n\n"
+        val notesPrefix = "要点说明：\n1. `Option<Box<Node<T>>>` 是 Rust 表示链表指针的惯用方式。"
+        val notesTail = "\n2. 自定义 `Drop` 可避免长链表递归释放导致栈溢出。"
+
+        val seg0 = intro + rustFenceOpen + rustMid // Cuts right inside unclosed ```rust fence at `self.`
+        val seg1 = seg0 // Exact duplicate snapshot
+        val seg2 = seg0 + rustClose + notesPrefix // Advances past fence close into prose
+        // Odd dropped-chunk segment (missing middle code) that carries the final sentence after a >=20-char anchor
+        val seg3CorruptedWithTail = intro + "struct Node<T> {}\n" + notesPrefix + notesTail
+
+        fun buildSnapshotSegment(index: Int, fullText: String, includeStop: Boolean = false): String = buildString {
+            appendLine("event: message_start")
+            appendLine("""data: {"type":"message_start","message":{"id":"msg_rust","type":"message","role":"assistant","content":[]}}""")
+            appendLine()
+            appendLine("event: content_block_start")
+            appendLine("""data: {"type":"content_block_start","index":$index,"content_block":{"type":"text","text":""}}""")
+            appendLine()
+            for (chunk in fullText.chunked(19)) {
+                val escaped = Json.encodeToString(kotlinx.serialization.serializer<String>(), chunk)
+                appendLine("event: content_block_delta")
+                appendLine("""data: {"type":"content_block_delta","index":$index,"delta":{"type":"text_delta","text":$escaped}}""")
+                appendLine()
+            }
+            if (includeStop) {
+                appendLine("event: content_block_stop")
+                appendLine("""data: {"type":"content_block_stop","index":$index}""")
+                appendLine()
+                appendLine("event: message_stop")
+                appendLine("""data: {"type":"message_stop"}""")
+                appendLine()
+            }
+        }
+
+        val ssePayload = buildString {
+            append(buildSnapshotSegment(0, seg0))
+            append(buildSnapshotSegment(1, seg1))
+            append(buildSnapshotSegment(2, seg2))
+            append(buildSnapshotSegment(3, seg3CorruptedWithTail, includeStop = true))
+            // Trailing stray message_start after message_stop (observed in real captures)
+            appendLine("event: message_start")
+            appendLine("""data: {"type":"message_start","message":{"id":"msg_rust","type":"message","role":"assistant","content":[]}}""")
+        }
+
+        val client = mockJsonClient {
+            respond(
+                content = ssePayload,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString())
+            )
+        }
+
+        val events = AgentLlmNetworkHelper.streamChatCompletion(
+            config = AgentLlmConfig(
+                protocol = AgentLlmProtocol.Anthropic,
+                apiKey = "anthropic-key",
+                model = "claude-sonnet-5-5"
+            ),
+            messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "请用 Rust 写一个链表程序")),
+            client = client
+        ).toList()
+
+        assertEquals(AgentLlmStreamEvent.Completed, events.last())
+        val assembled = events.filterIsInstance<AgentLlmStreamEvent.TextDelta>().joinToString("") { it.delta }
+        val expected = intro + rustFenceOpen + rustMid + rustClose + notesPrefix + notesTail
+        assertEquals(expected, assembled)
+        assertEquals(1, assembled.split("下面是一个用 Rust 实现的").size - 1)
+        assertEquals(2, assembled.split("```").size - 1)
+    }
+
+    @Test
+    fun streamAnthropicSealsInterruptedContendedBlockDuringReplay() = runBlocking {
+        val cleanPart1 = "下面是一个完整的 Rust 单向链表实现，包含头插与头删操作：\n```rust\nfn a() {}\n"
+        val cleanPart2 = "fn b() {}\n```\n要点说明：链表节点通过 Box 分配在堆上。"
+        val ssePayload = """
+            event: message_start
+            data: {"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[]}}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":${Json.encodeToString(kotlinx.serialization.serializer<String>(), cleanPart1)}}}
+
+            event: message_start
+            data: {"type":"message_start","message":{"id":"msg_1","role":"assistant","content":[]}}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"CORRUPTED_INTERLEAVED_CHUNK"}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":${Json.encodeToString(kotlinx.serialization.serializer<String>(), cleanPart1 + cleanPart2)}}}
+
+            event: content_block_stop
+            data: {"type":"content_block_stop","index":1}
+
+            event: message_stop
+            data: {"type":"message_stop"}
+        """.trimIndent()
+
+        val client = mockJsonClient {
+            respond(
+                content = ssePayload,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString())
+            )
+        }
+
+        val events = AgentLlmNetworkHelper.streamChatCompletion(
+            config = AgentLlmConfig(
+                protocol = AgentLlmProtocol.Anthropic,
+                apiKey = "anthropic-key",
+                model = "claude-sonnet-5-5"
+            ),
+            messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Rust")),
+            client = client
+        ).toList()
+
+        val assembled = events.filterIsInstance<AgentLlmStreamEvent.TextDelta>().joinToString("") { it.delta }
+        assertEquals(cleanPart1 + cleanPart2, assembled)
+    }
+
+    @Test
+    fun streamAnthropicPreservesDistinctMultiTextBlocksInSingleMessage() = runBlocking {
+        val part1 = "第一段分析内容足够长，用于触发多文本块前缀探测阈值检查逻辑。"
+        val part2 = "\n\n第二段是独立的总结段落，不应被误判为快照重放。"
+        val ssePayload = """
+            event: message_start
+            data: {"type":"message_start","message":{"id":"msg_multi","role":"assistant","content":[]}}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":${Json.encodeToString(kotlinx.serialization.serializer<String>(), part1)}}}
+
+            event: content_block_stop
+            data: {"type":"content_block_stop","index":0}
+
+            event: content_block_start
+            data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+            event: content_block_delta
+            data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":${Json.encodeToString(kotlinx.serialization.serializer<String>(), part2)}}}
+
+            event: content_block_stop
+            data: {"type":"content_block_stop","index":1}
+
+            event: message_stop
+            data: {"type":"message_stop"}
+        """.trimIndent()
+
+        val client = mockJsonClient {
+            respond(
+                content = ssePayload,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString())
+            )
+        }
+
+        val events = AgentLlmNetworkHelper.streamChatCompletion(
+            config = AgentLlmConfig(
+                protocol = AgentLlmProtocol.Anthropic,
+                apiKey = "anthropic-key",
+                model = "claude-sonnet-5-5"
+            ),
+            messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Hi")),
+            client = client
+        ).toList()
+
+        val assembled = events.filterIsInstance<AgentLlmStreamEvent.TextDelta>().joinToString("") { it.delta }
+        assertEquals(part1 + part2, assembled)
+    }
+
+    @Test
+    fun streamOpenAiSnapshotMessageFallbackDeduplicatesCumulativeContent() = runBlocking {
+        val ssePayload = """
+            data: {"choices":[{"index":0,"message":{"role":"assistant","content":"Hello"}}]}
+
+            data: {"choices":[{"index":0,"message":{"role":"assistant","content":"Hello, world!"}}]}
+
+            data: [DONE]
+        """.trimIndent()
+
+        val client = mockJsonClient {
+            respond(
+                content = ssePayload,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString())
+            )
+        }
+
+        val events = AgentLlmNetworkHelper.streamChatCompletion(
+            config = AgentLlmConfig(
+                protocol = AgentLlmProtocol.OpenAI,
+                apiKey = "openai-key",
+                model = "gpt-test"
+            ),
+            messages = listOf(AgentLlmMessage(role = AgentLlmRole.User, content = "Hi")),
+            client = client
+        ).toList()
+
+        assertEquals(
+            listOf(
+                AgentLlmStreamEvent.TextDelta("Hello"),
+                AgentLlmStreamEvent.TextDelta(", world!"),
+                AgentLlmStreamEvent.Completed
+            ),
+            events
+        )
+    }
+
+    @Test
+    fun parseAnthropicResponseDeduplicatesCumulativeSnapshotTextBlocks() {
+        val snap1 = "下面是一个用 Rust 实现的单向链表程序，包含节点定义与基础插入删除方法。"
+        val snap2 = snap1 + "\n```rust\npub struct LinkedList<T> { head: Option<Box<Node<T>>> }\n```"
+        val response = """
+            {
+              "content": [
+                {"type": "text", "text": ${Json.encodeToString(kotlinx.serialization.serializer<String>(), snap1)}},
+                {"type": "text", "text": ${Json.encodeToString(kotlinx.serialization.serializer<String>(), snap1)}},
+                {"type": "text", "text": ${Json.encodeToString(kotlinx.serialization.serializer<String>(), snap2)}}
+              ]
+            }
+        """.trimIndent()
+
+        val result = AgentLlmNetworkHelper.parseResponse(AgentLlmProtocol.Anthropic, response)
+        assertIs<AgentLlmResult.Success>(result)
+        assertEquals(snap2, result.content)
+    }
+
     @OptIn(ExperimentalSerializationApi::class)
     private fun mockJsonClient(handler: suspend MockRequestHandleScope.(HttpRequestData) -> HttpResponseData): HttpClient =
         HttpClient(MockEngine) {

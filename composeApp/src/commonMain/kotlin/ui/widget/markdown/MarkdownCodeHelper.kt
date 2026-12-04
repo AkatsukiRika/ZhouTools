@@ -207,4 +207,34 @@ object MarkdownCodeHelper {
             }
         }
     }
+
+    /**
+     * Extends a previously highlighted [AnnotatedString] onto [newCode] synchronously during
+     * incremental streaming so newly arrived characters appear immediately without unstyled flashes.
+     */
+    fun extendHighlightedCode(
+        previous: AnnotatedString,
+        newCode: String
+    ): AnnotatedString {
+        if (previous.text == newCode) {
+            return previous
+        }
+        if (newCode.isEmpty() || previous.text.isEmpty() || !newCode.startsWith(previous.text)) {
+            return AnnotatedString(newCode)
+        }
+        if (previous.spanStyles.isEmpty()) {
+            return AnnotatedString(newCode)
+        }
+        val prefixLength = previous.text.length
+        return buildAnnotatedString {
+            append(newCode)
+            for (span in previous.spanStyles) {
+                val start = span.start.coerceIn(0, prefixLength)
+                val end = span.end.coerceIn(start, prefixLength)
+                if (start < end) {
+                    addStyle(span.item, start, end)
+                }
+            }
+        }
+    }
 }

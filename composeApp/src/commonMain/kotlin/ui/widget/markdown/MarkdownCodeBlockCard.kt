@@ -17,10 +17,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -42,6 +40,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.snipme.highlights.Highlights
+import dev.snipme.highlights.model.SyntaxLanguage
+import dev.snipme.highlights.model.SyntaxTheme
 import dev.snipme.highlights.model.SyntaxThemes
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -61,13 +61,13 @@ internal fun MarkdownCodeBlockCard(
     onCopyCode: ((String) -> Unit)?,
     modifier: Modifier = Modifier
 ) {
-    val highlightsBuilder = remember(style.isDarkCodeBlock) {
-        Highlights.Builder().theme(SyntaxThemes.default(darkMode = style.isDarkCodeBlock))
+    val syntaxTheme = remember(style.isDarkCodeBlock) {
+        SyntaxThemes.default(darkMode = style.isDarkCodeBlock)
     }
-    val highlightedCode by produceHighlightedCodeState(
+    val highlightedCode = rememberHighlightedCode(
         code = code,
         language = language,
-        highlightsBuilder = highlightsBuilder
+        syntaxTheme = syntaxTheme
     )
 
     val shape = RoundedCornerShape(style.cornerRadius)
@@ -235,35 +235,39 @@ private fun CopiedCheckIcon(color: Color, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun produceHighlightedCodeState(
+private fun rememberHighlightedCode(
     code: String,
     language: String?,
-    highlightsBuilder: Highlights.Builder
-): State<AnnotatedString> = produceState(
-    initialValue = AnnotatedString(code),
-    key1 = code,
-    key2 = language,
-    key3 = highlightsBuilder
-) {
-    if (code.isEmpty()) {
-        value = AnnotatedString("")
-        return@produceState
+    syntaxTheme: SyntaxTheme
+): AnnotatedString {
+    var highlightedState by remember(language, syntaxTheme) {
+        mutableStateOf(AnnotatedString(code))
+    }
+    val displayText = remember(code, highlightedState) {
+        MarkdownCodeHelper.extendHighlightedCode(highlightedState, code)
     }
 
-    val syntaxLanguage = MarkdownCodeHelper.resolveSyntaxLanguage(language)
-    val highlighted = withContext(Dispatchers.Default) {
-        runCatching {
-            val highlights = highlightsBuilder
-                .code(code)
-                .let { builder ->
-                    if (syntaxLanguage != null) builder.language(syntaxLanguage) else builder
-                }
-                .build()
-                .getHighlights()
-            MarkdownCodeHelper.applySyntaxHighlights(code, highlights)
-        }.getOrElse {
-            AnnotatedString(code)
+    LaunchedEffect(code, language, syntaxTheme) {
+        if (code.isEmpty()) {
+            highlightedState = AnnotatedString("")
+            return@LaunchedEffect
         }
+
+        val syntaxLanguage = MarkdownCodeHelper.resolveSyntaxLanguage(language) ?: SyntaxLanguage.DEFAULT
+        val computed = withContext(Dispatchers.Default) {
+            runCatching {
+                val highlights = Highlights.Builder(
+                    code = code,
+                    language = syntaxLanguage,
+                    theme = syntaxTheme
+                ).build().getHighlights()
+                MarkdownCodeHelper.applySyntaxHighlights(code, highlights)
+            }.getOrElse {
+                AnnotatedString(code)
+            }
+        }
+        highlightedState = computed
     }
-    value = highlighted
+
+    return displayText
 }

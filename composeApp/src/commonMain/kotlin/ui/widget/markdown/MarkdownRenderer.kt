@@ -207,7 +207,9 @@ fun MarkdownRenderer(
             extendedSpans = extendedSpans,
             components = components,
             loading = { mod ->
-                val fallbackSuccess = retainedSuccessState
+                val fallbackSuccess = retainedSuccessState?.takeIf { prev ->
+                    isStreaming || normalizedContent.startsWith(prev.content.take(64))
+                }
                 if (fallbackSuccess != null) {
                     MarkdownSuccess(state = fallbackSuccess, components = components, modifier = mod)
                 } else {

@@ -10,6 +10,7 @@ object MarkdownNormalizer {
 
     private data class OpenFence(
         val quotePrefix: String,
+        val indentSpaces: Int,
         val markerChar: Char,
         val markerLength: Int
     )
@@ -39,6 +40,9 @@ object MarkdownNormalizer {
 
         val closingLine = buildString {
             append(unclosedFence.quotePrefix)
+            repeat(unclosedFence.indentSpaces) {
+                append(' ')
+            }
             repeat(unclosedFence.markerLength) {
                 append(unclosedFence.markerChar)
             }
@@ -52,17 +56,56 @@ object MarkdownNormalizer {
 
     private fun findUnclosedFence(text: String): OpenFence? {
         var openFence: OpenFence? = null
+        var inListContext = false
+        var sawBlankLineInList = false
         val lines = text.split('\n')
         for (line in lines) {
             val (quotePrefix, strippedLine) = splitBlockQuotePrefix(line)
             val currentFence = openFence
             if (currentFence == null) {
-                openFence = parseOpeningFence(quotePrefix, strippedLine)
+                if (strippedLine.isBlank()) {
+                    if (inListContext) {
+                        sawBlankLineInList = true
+                    }
+                    continue
+                }
+                if (isListMarkerLine(strippedLine)) {
+                    inListContext = true
+                    sawBlankLineInList = false
+                } else if (sawBlankLineInList && strippedLine.takeWhile { it == ' ' }.isEmpty()) {
+                    inListContext = false
+                    sawBlankLineInList = false
+                }
+                openFence = parseOpeningFence(
+                    quotePrefix = quotePrefix,
+                    line = strippedLine,
+                    allowListIndent = inListContext
+                )
             } else if (isClosingFence(strippedLine, currentFence)) {
                 openFence = null
             }
         }
         return openFence
+    }
+
+    private fun isListMarkerLine(line: String): Boolean {
+        val leadingSpaces = line.takeWhile { it == ' ' }.length
+        if (leadingSpaces > 11 || leadingSpaces >= line.length) return false
+        val rest = line.substring(leadingSpaces)
+        if (rest.length >= 2 && (rest[0] == '-' || rest[0] == '*' || rest[0] == '+') &&
+            (rest[1] == ' ' || rest[1] == '\t')
+        ) {
+            return true
+        }
+        val digits = rest.takeWhile { it.isDigit() }.length
+        if (digits in 1..9 && digits + 1 < rest.length) {
+            val delimiter = rest[digits]
+            val after = rest[digits + 1]
+            if ((delimiter == '.' || delimiter == ')') && (after == ' ' || after == '\t')) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun splitBlockQuotePrefix(line: String): Pair<String, String> {
@@ -92,10 +135,14 @@ object MarkdownNormalizer {
         }
     }
 
-    private fun parseOpeningFence(quotePrefix: String, line: String): OpenFence? {
+    private fun parseOpeningFence(
+        quotePrefix: String,
+        line: String,
+        allowListIndent: Boolean
+    ): OpenFence? {
         val leadingSpaces = line.takeWhile { it == ' ' }.length
-        // Allow up to 3 spaces at top-level, or indented fences inside lists (up to 11 spaces)
-        if (leadingSpaces > 11) return null
+        val maxOpeningSpaces = if (allowListIndent) 11 else 3
+        if (leadingSpaces > maxOpeningSpaces) return null
 
         val rest = line.substring(leadingSpaces)
         if (rest.length < 3) return null
@@ -115,6 +162,7 @@ object MarkdownNormalizer {
 
         return OpenFence(
             quotePrefix = quotePrefix,
+            indentSpaces = leadingSpaces,
             markerChar = firstChar,
             markerLength = markerLength
         )
@@ -122,7 +170,9 @@ object MarkdownNormalizer {
 
     private fun isClosingFence(line: String, openFence: OpenFence): Boolean {
         val leadingSpaces = line.takeWhile { it == ' ' }.length
-        if (leadingSpaces > 11) return false
+        // Per CommonMark §4.5, a closing code fence may be indented by at most 3 spaces
+        // relative to the enclosing block's content offset; 4+ extra spaces are code content.
+        if (leadingSpaces > openFence.indentSpaces + 3) return false
 
         val rest = line.substring(leadingSpaces)
         val markerLength = rest.takeWhile { it == openFence.markerChar }.length

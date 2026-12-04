@@ -73,11 +73,258 @@ internal data class AgentLlmRequest(
     val body: JsonObject
 )
 
-private sealed interface SseChunkOutcome {
-    data class Delta(val text: String) : SseChunkOutcome
+internal sealed interface SseChunkOutcome {
+    data object MessageStart : SseChunkOutcome
+    data class BlockStart(
+        val index: Int,
+        val isTextBlock: Boolean,
+        val initialText: String?
+    ) : SseChunkOutcome
+    data class Delta(val index: Int?, val text: String) : SseChunkOutcome
+    data class BlockStop(val index: Int?) : SseChunkOutcome
+    data class Snapshot(val text: String) : SseChunkOutcome
     data object Ignore : SseChunkOutcome
     data object Done : SseChunkOutcome
     data class Error(val message: String) : SseChunkOutcome
+}
+
+/**
+ * Stateful SSE text stream assembler that preserves zero-latency token streaming for
+ * standard incremental SSE while deduplicating cumulative snapshot replays (e.g. proxy
+ * gateways that repeatedly emit `message_start` + full-prefix `content_block_delta`s).
+ */
+internal class SseStreamAssembler {
+    private enum class BlockMode { Direct, Probe, Replay }
+
+    private class BlockState(
+        var mode: BlockMode
+    ) {
+        val buffer = StringBuilder()
+        var verifiedPrefixLength: Int = 0
+        var diverged: Boolean = false
+        var contended: Boolean = false
+        var stopped: Boolean = false
+    }
+
+    private val accumulated = StringBuilder()
+    private val blocks = mutableMapOf<Int, BlockState>()
+    private var messageStartCount = 0
+    private var inReplayMode = false
+    private var firstTextBlockIndex: Int? = null
+    private var currentBlockIndex = 0
+
+    val accumulatedText: String
+        get() = accumulated.toString()
+
+    fun onOutcome(outcome: SseChunkOutcome, out: MutableList<String>) {
+        when (outcome) {
+            SseChunkOutcome.MessageStart -> {
+                messageStartCount++
+                if (messageStartCount > 1 && accumulated.isNotEmpty()) {
+                    enterReplayMode(interruptedExceptIndex = null, out = out)
+                }
+            }
+
+            is SseChunkOutcome.BlockStart -> {
+                currentBlockIndex = outcome.index
+                if (inReplayMode) {
+                    sealActiveBlocksOnInterruption(exceptIndex = outcome.index, out = out)
+                    if (outcome.isTextBlock) {
+                        blocks[outcome.index] = BlockState(mode = BlockMode.Replay)
+                    } else {
+                        blocks.remove(outcome.index)
+                    }
+                } else if (outcome.isTextBlock) {
+                    getOrCreateBlock(outcome.index)
+                }
+                if (outcome.isTextBlock && !outcome.initialText.isNullOrEmpty()) {
+                    feedBlock(outcome.index, outcome.initialText, out)
+                }
+            }
+
+            is SseChunkOutcome.Delta -> {
+                val targetIndex = outcome.index ?: currentBlockIndex
+                feedBlock(targetIndex, outcome.text, out)
+            }
+
+            is SseChunkOutcome.BlockStop -> {
+                val targetIndex = outcome.index ?: currentBlockIndex
+                blocks[targetIndex]?.let { block ->
+                    block.stopped = true
+                    recoverTailFromDivergedBlock(block, out)
+                }
+            }
+
+            is SseChunkOutcome.Snapshot -> {
+                applySnapshot(outcome.text, out)
+            }
+
+            SseChunkOutcome.Done -> {
+                finish(out)
+            }
+
+            SseChunkOutcome.Ignore,
+            is SseChunkOutcome.Error -> Unit
+        }
+    }
+
+    fun finish(out: MutableList<String>) {
+        for (block in blocks.values) {
+            if (block.mode == BlockMode.Probe && !inReplayMode && messageStartCount <= 1) {
+                // Short legitimate second text block that happened to match the opening chars
+                val pending = block.buffer.toString()
+                block.mode = BlockMode.Direct
+                emitText(pending, out)
+            } else {
+                recoverTailFromDivergedBlock(block, out)
+            }
+        }
+    }
+
+    private fun enterReplayMode(interruptedExceptIndex: Int?, out: MutableList<String>) {
+        inReplayMode = true
+        for (block in blocks.values) {
+            if (block.mode == BlockMode.Probe) {
+                block.mode = BlockMode.Replay
+            }
+        }
+        sealActiveBlocksOnInterruption(exceptIndex = interruptedExceptIndex, out = out)
+    }
+
+    private fun sealActiveBlocksOnInterruption(exceptIndex: Int?, out: MutableList<String>) {
+        for ((index, block) in blocks) {
+            if (index != exceptIndex && !block.stopped) {
+                recoverTailFromDivergedBlock(block, out)
+                block.contended = true
+                block.diverged = true
+            }
+        }
+    }
+
+    private fun getOrCreateBlock(index: Int): BlockState {
+        blocks[index]?.let { return it }
+        val mode = when {
+            firstTextBlockIndex == null && accumulated.isEmpty() -> {
+                firstTextBlockIndex = index
+                BlockMode.Direct
+            }
+            inReplayMode -> BlockMode.Replay
+            accumulated.length >= REPLAY_PROBE_THRESHOLD -> BlockMode.Probe
+            else -> BlockMode.Direct
+        }
+        return BlockState(mode = mode).also { blocks[index] = it }
+    }
+
+    private fun feedBlock(index: Int, text: String, out: MutableList<String>) {
+        if (text.isEmpty()) return
+        val block = getOrCreateBlock(index)
+        if (block.contended) return
+
+        when (block.mode) {
+            BlockMode.Direct -> {
+                block.buffer.append(text)
+                emitText(text, out)
+                block.verifiedPrefixLength = block.buffer.length.coerceAtMost(accumulated.length)
+            }
+
+            BlockMode.Probe -> {
+                block.buffer.append(text)
+                val buf = block.buffer
+                if (matchesAccumulatedPrefix(block)) {
+                    if (buf.length <= accumulated.length) {
+                        if (buf.length >= REPLAY_PROBE_THRESHOLD || messageStartCount > 1) {
+                            enterReplayMode(interruptedExceptIndex = index, out = out)
+                            block.mode = BlockMode.Replay
+                        }
+                    } else if (accumulated.length >= REPLAY_PROBE_THRESHOLD) {
+                        val suffix = buf.substring(accumulated.length)
+                        enterReplayMode(interruptedExceptIndex = index, out = out)
+                        block.mode = BlockMode.Replay
+                        emitText(suffix, out)
+                        block.verifiedPrefixLength = buf.length
+                    }
+                } else {
+                    // Genuine distinct text block: flush buffered text immediately and stream directly
+                    val buffered = buf.toString()
+                    block.mode = BlockMode.Direct
+                    emitText(buffered, out)
+                }
+            }
+
+            BlockMode.Replay -> {
+                block.buffer.append(text)
+                if (block.diverged) return
+                if (!matchesAccumulatedPrefix(block)) {
+                    block.diverged = true
+                    return
+                }
+                val bufLen = block.buffer.length
+                val accLen = accumulated.length
+                if (bufLen > accLen) {
+                    val suffix = block.buffer.substring(accLen)
+                    emitText(suffix, out)
+                    block.verifiedPrefixLength = bufLen
+                }
+            }
+        }
+    }
+
+    private fun matchesAccumulatedPrefix(block: BlockState): Boolean {
+        val limit = minOf(block.buffer.length, accumulated.length)
+        var i = block.verifiedPrefixLength
+        while (i < limit) {
+            if (block.buffer[i] != accumulated[i]) {
+                return false
+            }
+            i++
+        }
+        block.verifiedPrefixLength = limit
+        return true
+    }
+
+    private fun recoverTailFromDivergedBlock(block: BlockState, out: MutableList<String>) {
+        if (!block.diverged || block.contended || block.buffer.isEmpty()) return
+        if (accumulated.length < TAIL_RECOVERY_ANCHOR_LENGTH) return
+
+        val anchor = accumulated.substring(accumulated.length - TAIL_RECOVERY_ANCHOR_LENGTH)
+        val matchIndex = block.buffer.lastIndexOf(anchor)
+        if (matchIndex >= 0) {
+            val tailStart = matchIndex + TAIL_RECOVERY_ANCHOR_LENGTH
+            if (tailStart < block.buffer.length) {
+                val extra = block.buffer.substring(tailStart)
+                emitText(extra, out)
+            }
+            block.diverged = false
+        }
+    }
+
+    private fun applySnapshot(snapshot: String, out: MutableList<String>) {
+        if (snapshot.isEmpty()) return
+        if (accumulated.isEmpty()) {
+            emitText(snapshot, out)
+            return
+        }
+        if (snapshot.length > accumulated.length && snapshot.startsWith(accumulated)) {
+            emitText(snapshot.substring(accumulated.length), out)
+        } else if (accumulated.startsWith(snapshot)) {
+            // Duplicate/shorter snapshot; ignore
+        } else {
+            // Non-overlapping fallback message
+            emitText(snapshot, out)
+        }
+    }
+
+    private fun emitText(text: String, out: MutableList<String>) {
+        if (text.isNotEmpty()) {
+            accumulated.append(text)
+            out.add(text)
+        }
+    }
+
+    companion object {
+        private const val REPLAY_PROBE_THRESHOLD = 24
+        private const val TAIL_RECOVERY_ANCHOR_LENGTH = 20
+    }
 }
 
 object AgentLlmNetworkHelper {
@@ -184,7 +431,8 @@ object AgentLlmNetworkHelper {
                 var currentEvent: String? = null
                 var sawSseField = false
                 val fallbackLines = mutableListOf<String>()
-                val accumulatedText = StringBuilder()
+                val assembler = SseStreamAssembler()
+                val pendingDeltas = mutableListOf<String>()
 
                 while (!channel.isClosedForRead) {
                     val rawLine = channel.readUTF8Line() ?: break
@@ -214,6 +462,11 @@ object AgentLlmNetworkHelper {
                                 .let { if (it.startsWith(" ")) it.substring(1) else it }
 
                             if (data.trim() == "[DONE]") {
+                                assembler.finish(pendingDeltas)
+                                for (delta in pendingDeltas) {
+                                    emit(AgentLlmStreamEvent.TextDelta(delta))
+                                }
+                                pendingDeltas.clear()
                                 break
                             }
                             if (data.isBlank()) {
@@ -221,20 +474,26 @@ object AgentLlmNetworkHelper {
                             }
 
                             when (val outcome = parseSseData(config.protocol, currentEvent, data)) {
-                                is SseChunkOutcome.Delta -> {
-                                    accumulatedText.append(outcome.text)
-                                    emit(AgentLlmStreamEvent.TextDelta(outcome.text))
-                                }
-
-                                SseChunkOutcome.Ignore -> Unit
-
-                                SseChunkOutcome.Done -> {
-                                    break
-                                }
-
                                 is SseChunkOutcome.Error -> {
                                     emit(AgentLlmStreamEvent.Failure(outcome.message))
                                     return@execute
+                                }
+
+                                SseChunkOutcome.Done -> {
+                                    assembler.onOutcome(outcome, pendingDeltas)
+                                    for (delta in pendingDeltas) {
+                                        emit(AgentLlmStreamEvent.TextDelta(delta))
+                                    }
+                                    pendingDeltas.clear()
+                                    break
+                                }
+
+                                else -> {
+                                    assembler.onOutcome(outcome, pendingDeltas)
+                                    for (delta in pendingDeltas) {
+                                        emit(AgentLlmStreamEvent.TextDelta(delta))
+                                    }
+                                    pendingDeltas.clear()
                                 }
                             }
                         }
@@ -261,7 +520,13 @@ object AgentLlmNetworkHelper {
                     return@execute
                 }
 
-                if (accumulatedText.toString().isBlank()) {
+                assembler.finish(pendingDeltas)
+                for (delta in pendingDeltas) {
+                    emit(AgentLlmStreamEvent.TextDelta(delta))
+                }
+                pendingDeltas.clear()
+
+                if (assembler.accumulatedText.isBlank()) {
                     emit(AgentLlmStreamEvent.Failure(PARSE_FAILURE_MESSAGE))
                 } else {
                     emit(AgentLlmStreamEvent.Completed)
@@ -313,10 +578,14 @@ object AgentLlmNetworkHelper {
         eventName: String?,
         data: String
     ): AgentLlmStreamEvent? = when (val outcome = parseSseData(protocol, eventName, data)) {
+        is SseChunkOutcome.BlockStart -> outcome.initialText?.let(AgentLlmStreamEvent::TextDelta)
         is SseChunkOutcome.Delta -> AgentLlmStreamEvent.TextDelta(outcome.text)
-        SseChunkOutcome.Ignore -> null
+        is SseChunkOutcome.Snapshot -> AgentLlmStreamEvent.TextDelta(outcome.text)
         SseChunkOutcome.Done -> AgentLlmStreamEvent.Completed
         is SseChunkOutcome.Error -> AgentLlmStreamEvent.Failure(outcome.message)
+        SseChunkOutcome.MessageStart,
+        is SseChunkOutcome.BlockStop,
+        SseChunkOutcome.Ignore -> null
     }
 
     private fun parseSseData(
@@ -347,11 +616,12 @@ object AgentLlmNetworkHelper {
             ?.jsonObject
             ?: return SseChunkOutcome.Ignore
 
+        val choiceIndex = firstChoice["index"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
         val deltaObject = firstChoice["delta"]?.jsonObject
         if (deltaObject != null) {
             val deltaText = deltaObject["content"]?.jsonPrimitive?.contentOrNull
             return if (!deltaText.isNullOrEmpty()) {
-                SseChunkOutcome.Delta(deltaText)
+                SseChunkOutcome.Delta(index = choiceIndex, text = deltaText)
             } else {
                 SseChunkOutcome.Ignore
             }
@@ -363,7 +633,7 @@ object AgentLlmNetworkHelper {
             ?.jsonPrimitive
             ?.contentOrNull
         return if (!fallbackContent.isNullOrEmpty()) {
-            SseChunkOutcome.Delta(fallbackContent)
+            SseChunkOutcome.Snapshot(fallbackContent)
         } else {
             SseChunkOutcome.Ignore
         }
@@ -372,32 +642,50 @@ object AgentLlmNetworkHelper {
     private fun parseAnthropicSseJson(eventName: String?, json: JsonObject): SseChunkOutcome {
         val type = json["type"]?.jsonPrimitive?.contentOrNull ?: eventName
         return when (type) {
+            "message_start" -> SseChunkOutcome.MessageStart
+
+            "content_block_start" -> {
+                val index = json["index"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+                val block = json["content_block"]?.jsonObject
+                val isTextBlock = block?.get("type")?.jsonPrimitive?.contentOrNull == "text"
+                val initialText = if (isTextBlock) {
+                    block["text"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+                SseChunkOutcome.BlockStart(
+                    index = index,
+                    isTextBlock = isTextBlock,
+                    initialText = initialText
+                )
+            }
+
             "content_block_delta" -> {
+                val index = json["index"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
                 val delta = json["delta"]?.jsonObject ?: return SseChunkOutcome.Ignore
                 val deltaType = delta["type"]?.jsonPrimitive?.contentOrNull
                 if (deltaType == null || deltaType == "text_delta") {
                     val text = delta["text"]?.jsonPrimitive?.contentOrNull
-                    if (!text.isNullOrEmpty()) SseChunkOutcome.Delta(text) else SseChunkOutcome.Ignore
+                    if (!text.isNullOrEmpty()) {
+                        SseChunkOutcome.Delta(index = index, text = text)
+                    } else {
+                        SseChunkOutcome.Ignore
+                    }
                 } else {
                     SseChunkOutcome.Ignore
                 }
             }
 
-            "content_block_start" -> {
-                val block = json["content_block"]?.jsonObject ?: return SseChunkOutcome.Ignore
-                if (block["type"]?.jsonPrimitive?.contentOrNull == "text") {
-                    val initialText = block["text"]?.jsonPrimitive?.contentOrNull
-                    if (!initialText.isNullOrEmpty()) SseChunkOutcome.Delta(initialText) else SseChunkOutcome.Ignore
-                } else {
-                    SseChunkOutcome.Ignore
-                }
+            "content_block_stop" -> {
+                val index = json["index"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                SseChunkOutcome.BlockStop(index = index)
             }
 
             "message_stop" -> SseChunkOutcome.Done
 
             "message" -> {
-                val fullText = json["content"]?.jsonArray?.firstTextContent()
-                if (!fullText.isNullOrEmpty()) SseChunkOutcome.Delta(fullText) else SseChunkOutcome.Ignore
+                val fullText = json["content"]?.jsonArray?.mergeAnthropicTextBlocks()
+                if (!fullText.isNullOrEmpty()) SseChunkOutcome.Snapshot(fullText) else SseChunkOutcome.Ignore
             }
 
             else -> SseChunkOutcome.Ignore
@@ -509,7 +797,7 @@ object AgentLlmNetworkHelper {
     private fun parseAnthropicResponse(response: JsonObject): AgentLlmResult {
         val content = response["content"]
             ?.jsonArray
-            ?.firstTextContent()
+            ?.mergeAnthropicTextBlocks()
 
         return if (content.isNullOrBlank()) {
             AgentLlmResult.Failure(PARSE_FAILURE_MESSAGE)
@@ -518,14 +806,29 @@ object AgentLlmNetworkHelper {
         }
     }
 
-    private fun JsonArray.firstTextContent(): String? {
-        firstOrNull { item ->
-            item.jsonObject["type"]?.jsonPrimitive?.contentOrNull == "text"
-        }?.let { item ->
-            return item.jsonObject["text"]?.jsonPrimitive?.contentOrNull
+    private fun JsonArray.mergeAnthropicTextBlocks(): String? {
+        val textBlocks = mapNotNull { item ->
+            val obj = item.jsonObject
+            if (obj["type"]?.jsonPrimitive?.contentOrNull == "text") {
+                obj["text"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
         }
+        if (textBlocks.isEmpty()) return null
+        if (textBlocks.size == 1) return textBlocks.first()
 
-        return null
+        val assembler = SseStreamAssembler()
+        val sink = mutableListOf<String>()
+        textBlocks.forEachIndexed { index, text ->
+            assembler.onOutcome(
+                SseChunkOutcome.BlockStart(index = index, isTextBlock = true, initialText = text),
+                sink
+            )
+            assembler.onOutcome(SseChunkOutcome.BlockStop(index = index), sink)
+        }
+        assembler.finish(sink)
+        return assembler.accumulatedText.ifEmpty { null }
     }
 }
 
