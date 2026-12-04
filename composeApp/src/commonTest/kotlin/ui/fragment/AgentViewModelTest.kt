@@ -8,21 +8,194 @@ import helper.AgentLlmStreamEvent
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.runBlocking
+import repository.AgentConversationRepository
+import repository.AgentConversationSummary
+import repository.AgentPreferencesStore
 
 class AgentViewModelTest {
 
+    private class InMemoryAgentPreferencesStore(
+        private var selectedModelId: String? = null
+    ) : AgentPreferencesStore {
+        override fun getSelectedModelId(): String? = selectedModelId
+
+        override fun setSelectedModelId(modelId: String) {
+            selectedModelId = modelId
+        }
+
+        override fun clear() {
+            selectedModelId = null
+        }
+    }
+
+    private class InMemoryAgentConversationRepository : AgentConversationRepository {
+        private data class StoredMessage(
+            val sortOrder: Long,
+            val message: AgentMessage
+        )
+
+        private val conversations = linkedMapOf<String, AgentConversationSummary>()
+        private val messagesByConversation = linkedMapOf<String, MutableList<StoredMessage>>()
+        private val _clearVersion = MutableStateFlow(0L)
+        override val clearVersion: StateFlow<Long> = _clearVersion.asStateFlow()
+
+        val getMessagesCalls = mutableListOf<String>()
+        val saveMessageCalls = mutableListOf<AgentMessage>()
+        val deletedMessageIds = mutableListOf<String>()
+
+        fun seedConversation(
+            id: String,
+            title: String,
+            createdAt: Long,
+            updatedAt: Long,
+            messages: List<AgentMessage>
+        ) {
+            conversations[id] = AgentConversationSummary(
+                id = id,
+                title = title,
+                createdAt = createdAt,
+                updatedAt = updatedAt
+            )
+            messagesByConversation[id] = messages.mapIndexed { index, message ->
+                StoredMessage(sortOrder = index + 1L, message = message)
+            }.toMutableList()
+        }
+
+        fun snapshotConversationIds(): List<String> {
+            return conversations.values
+                .sortedWith(compareByDescending<AgentConversationSummary> { it.updatedAt }.thenByDescending { it.createdAt })
+                .map { it.id }
+        }
+
+        fun snapshotMessages(conversationId: String): List<AgentMessage> {
+            return messagesByConversation[conversationId]
+                .orEmpty()
+                .sortedWith(compareBy<StoredMessage> { it.sortOrder }.thenBy { it.message.createdAt })
+                .map { it.message }
+        }
+
+        override suspend fun recoverStaleMessages() {
+            messagesByConversation.values.forEach { list ->
+                list.removeAll {
+                    it.message.status == AgentMessageStatus.Sending && it.message.content.isBlank()
+                }
+                for (i in list.indices) {
+                    val item = list[i]
+                    if (item.message.status == AgentMessageStatus.Sending) {
+                        list[i] = item.copy(message = item.message.copy(status = AgentMessageStatus.Failed))
+                    }
+                }
+            }
+        }
+
+        override suspend fun getConversations(): List<AgentConversationSummary> {
+            return conversations.values
+                .sortedWith(compareByDescending<AgentConversationSummary> { it.updatedAt }.thenByDescending { it.createdAt })
+        }
+
+        override suspend fun getMessages(conversationId: String): List<AgentMessage> {
+            getMessagesCalls.add(conversationId)
+            return snapshotMessages(conversationId)
+        }
+
+        override suspend fun saveMessage(
+            conversationId: String,
+            conversationTitle: String,
+            conversationUpdatedAt: Long,
+            message: AgentMessage,
+            expectedClearVersion: Long?
+        ) {
+            if (expectedClearVersion != null && _clearVersion.value != expectedClearVersion) {
+                return
+            }
+            saveMessageCalls.add(message)
+            val existingConversation = conversations[conversationId]
+            conversations[conversationId] = AgentConversationSummary(
+                id = conversationId,
+                title = conversationTitle,
+                createdAt = existingConversation?.createdAt ?: conversationUpdatedAt,
+                updatedAt = conversationUpdatedAt
+            )
+            val list = messagesByConversation.getOrPut(conversationId) { mutableListOf() }
+            val existingIndex = list.indexOfFirst { it.message.id == message.id }
+            if (existingIndex >= 0) {
+                val existing = list[existingIndex]
+                list[existingIndex] = existing.copy(
+                    message = message.copy(createdAt = existing.message.createdAt)
+                )
+            } else {
+                val nextOrder = (list.maxOfOrNull { it.sortOrder } ?: 0L) + 1L
+                list.add(StoredMessage(sortOrder = nextOrder, message = message))
+            }
+        }
+
+        override suspend fun deleteMessage(
+            conversationId: String,
+            messageId: String,
+            conversationTitle: String,
+            conversationUpdatedAt: Long,
+            expectedClearVersion: Long?
+        ) {
+            if (expectedClearVersion != null && _clearVersion.value != expectedClearVersion) {
+                return
+            }
+            deletedMessageIds.add(messageId)
+            messagesByConversation[conversationId]?.removeAll { it.message.id == messageId }
+            val existing = conversations[conversationId]
+            if (existing != null) {
+                conversations[conversationId] = existing.copy(
+                    title = conversationTitle,
+                    updatedAt = conversationUpdatedAt
+                )
+            }
+        }
+
+        override suspend fun deleteConversation(conversationId: String) {
+            conversations.remove(conversationId)
+            messagesByConversation.remove(conversationId)
+        }
+
+        override suspend fun clearAll() {
+            conversations.clear()
+            messagesByConversation.clear()
+            _clearVersion.value += 1L
+        }
+    }
+
+    private fun createViewModel(
+        llmStreamer: (AgentLlmConfig, List<AgentLlmMessage>) -> kotlinx.coroutines.flow.Flow<AgentLlmStreamEvent> = { _, _ ->
+            flowOf(AgentLlmStreamEvent.Completed)
+        },
+        repository: AgentConversationRepository = InMemoryAgentConversationRepository(),
+        preferencesStore: AgentPreferencesStore = InMemoryAgentPreferencesStore(),
+        clock: () -> Long = { 1000L },
+        coroutineScope: CoroutineScope? = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
+    ): AgentViewModel {
+        return AgentViewModel(
+            llmStreamer = llmStreamer,
+            repository = repository,
+            preferencesStore = preferencesStore,
+            clock = clock,
+            coroutineScope = coroutineScope
+        )
+    }
+
     @Test
     fun initialStateHasEmptyMessagesAndEmptyInput() {
-        val viewModel = AgentViewModel()
+        val viewModel = createViewModel()
 
         val state = viewModel.uiState.value
 
@@ -48,7 +221,7 @@ class AgentViewModelTest {
 
     @Test
     fun inputChangedUpdatesInputText() {
-        val viewModel = AgentViewModel()
+        val viewModel = createViewModel()
 
         viewModel.dispatch(AgentAction.InputChanged("Plan my day"))
 
@@ -57,7 +230,8 @@ class AgentViewModelTest {
 
     @Test
     fun sendMessageIgnoresBlankInput() {
-        val viewModel = AgentViewModel()
+        val repository = InMemoryAgentConversationRepository()
+        val viewModel = createViewModel(repository = repository)
 
         viewModel.dispatch(AgentAction.InputChanged("   "))
         viewModel.dispatch(AgentAction.SendMessage)
@@ -65,11 +239,14 @@ class AgentViewModelTest {
         val state = viewModel.uiState.value
         assertEquals("   ", state.inputText)
         assertTrue(state.messages.isEmpty())
+        assertTrue(repository.snapshotConversationIds().isEmpty())
     }
 
     @Test
     fun sendMessageStreamsUserAndAssistantMessages() = runBlocking {
-        val viewModel = AgentViewModel(
+        val repository = InMemoryAgentConversationRepository()
+        val viewModel = createViewModel(
+            repository = repository,
             llmStreamer = { _, _ ->
                 flowOf(
                     AgentLlmStreamEvent.TextDelta("Here is "),
@@ -95,12 +272,18 @@ class AgentViewModelTest {
         assertEquals(AgentRole.Assistant, state.messages[1].role)
         assertEquals("Here is the plan.", state.messages[1].content)
         assertEquals(AgentMessageStatus.Sent, state.messages[1].status)
+
+        val persistedMessages = repository.snapshotMessages(state.currentConversationId)
+        assertEquals(2, persistedMessages.size)
+        assertEquals("Plan my day", persistedMessages[0].content)
+        assertEquals("Here is the plan.", persistedMessages[1].content)
+        assertEquals(AgentMessageStatus.Sent, persistedMessages[1].status)
     }
 
     @Test
     fun sendMessageShowsThinkingStateUntilFirstVisibleDeltaAndAppendsIncrementally() = runBlocking {
         val streamChannel = Channel<AgentLlmStreamEvent>(Channel.UNLIMITED)
-        val viewModel = AgentViewModel(
+        val viewModel = createViewModel(
             llmStreamer = { _, _ -> streamChannel.receiveAsFlow() },
             coroutineScope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
         )
@@ -145,7 +328,7 @@ class AgentViewModelTest {
     fun sendMessagePassesSelectedClaudeModelToLlmStreamer() = runBlocking {
         var capturedConfig: AgentLlmConfig? = null
         var capturedMessages: List<AgentLlmMessage> = emptyList()
-        val viewModel = AgentViewModel(
+        val viewModel = createViewModel(
             llmStreamer = { config, messages ->
                 capturedConfig = config
                 capturedMessages = messages
@@ -170,7 +353,9 @@ class AgentViewModelTest {
 
     @Test
     fun sendFailureDuringThinkingRemovesPlaceholderAndShowsError() = runBlocking {
-        val viewModel = AgentViewModel(
+        val repository = InMemoryAgentConversationRepository()
+        val viewModel = createViewModel(
+            repository = repository,
             llmStreamer = { _, _ ->
                 flowOf(AgentLlmStreamEvent.Failure("API Key is required."))
             }
@@ -187,11 +372,17 @@ class AgentViewModelTest {
         assertEquals(1, state.messages.size)
         assertEquals(AgentRole.User, state.messages[0].role)
         assertEquals("Hello", state.messages[0].content)
+
+        val persistedMessages = repository.snapshotMessages(state.currentConversationId)
+        assertEquals(1, persistedMessages.size)
+        assertEquals(AgentRole.User, persistedMessages[0].role)
     }
 
     @Test
     fun sendFailureAfterPartialDeltasKeepsPartialAssistantMessageAsFailed() = runBlocking {
-        val viewModel = AgentViewModel(
+        val repository = InMemoryAgentConversationRepository()
+        val viewModel = createViewModel(
+            repository = repository,
             llmStreamer = { _, _ ->
                 flowOf(
                     AgentLlmStreamEvent.TextDelta("Partial response"),
@@ -211,12 +402,19 @@ class AgentViewModelTest {
         assertEquals(2, state.messages.size)
         assertEquals("Partial response", state.messages[1].content)
         assertEquals(AgentMessageStatus.Failed, state.messages[1].status)
+
+        val persistedMessages = repository.snapshotMessages(state.currentConversationId)
+        assertEquals(2, persistedMessages.size)
+        assertEquals("Partial response", persistedMessages[1].content)
+        assertEquals(AgentMessageStatus.Failed, persistedMessages[1].status)
     }
 
     @Test
     fun switchingConversationDuringStreamKeepsDeltasInOriginConversation() = runBlocking {
         val streamChannel = Channel<AgentLlmStreamEvent>(Channel.UNLIMITED)
-        val viewModel = AgentViewModel(
+        val repository = InMemoryAgentConversationRepository()
+        val viewModel = createViewModel(
+            repository = repository,
             llmStreamer = { _, _ -> streamChannel.receiveAsFlow() },
             coroutineScope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
         )
@@ -241,11 +439,16 @@ class AgentViewModelTest {
         assertEquals("First question", firstConvState.messages[0].content)
         assertEquals("First answer", firstConvState.messages[1].content)
         assertEquals(AgentMessageStatus.Sent, firstConvState.messages[1].status)
+
+        val persisted = repository.snapshotMessages(firstConversationId)
+        assertEquals(2, persisted.size)
+        assertEquals("First answer", persisted[1].content)
+        assertEquals(AgentMessageStatus.Sent, persisted[1].status)
     }
 
     @Test
     fun dismissErrorClearsErrorMessage() = runBlocking {
-        val viewModel = AgentViewModel(
+        val viewModel = createViewModel(
             llmStreamer = { _, _ ->
                 flowOf(AgentLlmStreamEvent.Failure("API Key is required."))
             }
@@ -260,8 +463,9 @@ class AgentViewModelTest {
     }
 
     @Test
-    fun createConversationAddsConversationAndSwitchesToIt() {
-        val viewModel = AgentViewModel()
+    fun createConversationAddsConversationAndSwitchesToItWithoutPersistingEmptyDraft() {
+        val repository = InMemoryAgentConversationRepository()
+        val viewModel = createViewModel(repository = repository)
         val initialConversationId = viewModel.uiState.value.currentConversationId
 
         viewModel.dispatch(AgentAction.CreateConversation)
@@ -270,11 +474,12 @@ class AgentViewModelTest {
         assertEquals(2, state.conversations.size)
         assertFalse(state.currentConversationId == initialConversationId)
         assertTrue(state.messages.isEmpty())
+        assertTrue(repository.snapshotConversationIds().isEmpty())
     }
 
     @Test
     fun openConversationSwitchesCurrentMessages() = runBlocking {
-        val viewModel = AgentViewModel(
+        val viewModel = createViewModel(
             llmStreamer = { _, _ ->
                 flowOf(
                     AgentLlmStreamEvent.TextDelta("Answer"),
@@ -299,8 +504,9 @@ class AgentViewModelTest {
     }
 
     @Test
-    fun selectModelUpdatesSelectedModel() {
-        val viewModel = AgentViewModel()
+    fun selectModelUpdatesAndPersistsSelectedModel() {
+        val preferencesStore = InMemoryAgentPreferencesStore()
+        val viewModel = createViewModel(preferencesStore = preferencesStore)
 
         viewModel.dispatch(AgentAction.SelectModel("deep"))
 
@@ -308,11 +514,15 @@ class AgentViewModelTest {
         assertEquals("deep", state.selectedModel.id)
         assertEquals("Deep", state.selectedModel.displayName)
         assertEquals("claude-opus-5-5", state.selectedModel.llmModelId)
+        assertEquals("deep", preferencesStore.getSelectedModelId())
+
+        val recreated = createViewModel(preferencesStore = preferencesStore)
+        assertEquals("deep", recreated.uiState.value.selectedModel.id)
     }
 
     @Test
     fun firstUserMessageBecomesConversationTitle() = runBlocking {
-        val viewModel = AgentViewModel(
+        val viewModel = createViewModel(
             llmStreamer = { _, _ ->
                 flowOf(
                     AgentLlmStreamEvent.TextDelta("Summary"),
@@ -327,5 +537,228 @@ class AgentViewModelTest {
 
         val state = viewModel.uiState.value
         assertEquals("Summarize project status", state.conversations.first().title)
+    }
+
+    @Test
+    fun startupRestoresMostRecentConversationAndLazyLoadsOlderConversations() = runBlocking {
+        val repository = InMemoryAgentConversationRepository()
+        repository.seedConversation(
+            id = "conv-old",
+            title = "Old Topic",
+            createdAt = 100L,
+            updatedAt = 200L,
+            messages = listOf(
+                AgentMessage("m-old-1", AgentRole.User, "Old question", 100L, AgentMessageStatus.Sent),
+                AgentMessage("m-old-2", AgentRole.Assistant, "Old answer", 200L, AgentMessageStatus.Sent)
+            )
+        )
+        repository.seedConversation(
+            id = "conv-recent",
+            title = "Recent Topic",
+            createdAt = 300L,
+            updatedAt = 500L,
+            messages = listOf(
+                AgentMessage("m-rec-1", AgentRole.User, "Recent question", 300L, AgentMessageStatus.Sent),
+                AgentMessage("m-rec-2", AgentRole.Assistant, "Recent answer", 500L, AgentMessageStatus.Sent)
+            )
+        )
+
+        val viewModel = createViewModel(repository = repository)
+        viewModel.awaitInitialLoad()
+
+        val state = viewModel.uiState.value
+        assertEquals("conv-recent", state.currentConversationId)
+        assertEquals(listOf("conv-recent", "conv-old"), state.conversations.map { it.id })
+        assertEquals(2, state.messages.size)
+        assertEquals("Recent answer", state.messages[1].content)
+        // Older conversation messages should not be fetched on startup
+        assertEquals(listOf("conv-recent"), repository.getMessagesCalls)
+
+        // Switching to older conversation triggers lazy load once
+        viewModel.dispatch(AgentAction.OpenConversation("conv-old"))
+        viewModel.awaitConversationLoad()
+
+        val switchedState = viewModel.uiState.value
+        assertEquals("conv-old", switchedState.currentConversationId)
+        assertEquals(2, switchedState.messages.size)
+        assertEquals("Old question", switchedState.messages[0].content)
+        assertEquals("Old answer", switchedState.messages[1].content)
+        assertEquals(listOf("conv-recent", "conv-old"), repository.getMessagesCalls)
+
+        // Re-opening already loaded conversation does not query again
+        viewModel.dispatch(AgentAction.OpenConversation("conv-recent"))
+        viewModel.dispatch(AgentAction.OpenConversation("conv-old"))
+        assertEquals(listOf("conv-recent", "conv-old"), repository.getMessagesCalls)
+    }
+
+    @Test
+    fun startupRecoversStaleSendingMessagesFromPreviousCrash() = runBlocking {
+        val repository = InMemoryAgentConversationRepository()
+        repository.seedConversation(
+            id = "conv-crash",
+            title = "Interrupted Chat",
+            createdAt = 100L,
+            updatedAt = 200L,
+            messages = listOf(
+                AgentMessage("m1", AgentRole.User, "Tell me a story", 100L, AgentMessageStatus.Sent),
+                AgentMessage("m2", AgentRole.Assistant, "Once upon a time...", 150L, AgentMessageStatus.Sending),
+                AgentMessage("m3", AgentRole.Assistant, "   ", 160L, AgentMessageStatus.Sending)
+            )
+        )
+
+        val viewModel = createViewModel(repository = repository)
+        viewModel.awaitInitialLoad()
+
+        val state = viewModel.uiState.value
+        assertFalse(state.isThinking)
+        assertEquals(2, state.messages.size)
+        assertEquals("Tell me a story", state.messages[0].content)
+        assertEquals(AgentMessageStatus.Sent, state.messages[0].status)
+        assertEquals("Once upon a time...", state.messages[1].content)
+        assertEquals(AgentMessageStatus.Failed, state.messages[1].status)
+    }
+
+    @Test
+    fun streamingThrottlesDraftPersistenceAndFinalizesOnCompletion() = runBlocking {
+        var now = 1000L
+        val streamChannel = Channel<AgentLlmStreamEvent>(Channel.UNLIMITED)
+        val repository = InMemoryAgentConversationRepository()
+        val viewModel = createViewModel(
+            repository = repository,
+            clock = { now },
+            llmStreamer = { _, _ -> streamChannel.receiveAsFlow() }
+        )
+
+        viewModel.dispatch(AgentAction.InputChanged("Write code"))
+        viewModel.dispatch(AgentAction.SendMessage)
+
+        // User message saved immediately
+        assertEquals(1, repository.saveMessageCalls.size)
+        assertEquals(AgentRole.User, repository.saveMessageCalls.first().role)
+
+        // Before throttle interval: no assistant draft persisted yet
+        now += 500L
+        streamChannel.send(AgentLlmStreamEvent.TextDelta("fun main() {"))
+        assertEquals(1, repository.saveMessageCalls.size)
+
+        // Reaching throttle interval: assistant draft persisted as Sending
+        now += STREAM_DRAFT_PERSIST_INTERVAL_MS
+        streamChannel.send(AgentLlmStreamEvent.TextDelta(" println(1) }"))
+        assertEquals(2, repository.saveMessageCalls.size)
+        assertEquals(AgentMessageStatus.Sending, repository.saveMessageCalls.last().status)
+        assertEquals("fun main() { println(1) }", repository.saveMessageCalls.last().content)
+
+        // Completing stream persists final Sent status
+        now += 200L
+        streamChannel.send(AgentLlmStreamEvent.Completed)
+        streamChannel.close()
+        viewModel.awaitPendingSend()
+
+        assertEquals(3, repository.saveMessageCalls.size)
+        assertEquals(AgentMessageStatus.Sent, repository.saveMessageCalls.last().status)
+    }
+
+    @Test
+    fun restartPreservesMessageOrderWhenCreatedInSameMillisecondAndAvoidsIdCollision() = runBlocking {
+        val repository = InMemoryAgentConversationRepository()
+        val preferencesStore = InMemoryAgentPreferencesStore()
+        val fixedClock = { 5000L }
+
+        val firstSession = createViewModel(
+            repository = repository,
+            preferencesStore = preferencesStore,
+            clock = fixedClock,
+            llmStreamer = { _, _ ->
+                flowOf(
+                    AgentLlmStreamEvent.TextDelta("First reply"),
+                    AgentLlmStreamEvent.Completed
+                )
+            }
+        )
+        firstSession.dispatch(AgentAction.InputChanged("First prompt"))
+        firstSession.dispatch(AgentAction.SendMessage)
+        firstSession.awaitPendingSend()
+
+        val firstConvId = firstSession.uiState.value.currentConversationId
+        val firstMessageIds = firstSession.uiState.value.messages.map { it.id }.toSet()
+
+        // Simulate app restart with fresh ViewModel instance
+        val secondSession = createViewModel(
+            repository = repository,
+            preferencesStore = preferencesStore,
+            clock = fixedClock,
+            llmStreamer = { _, _ ->
+                flowOf(
+                    AgentLlmStreamEvent.TextDelta("Second reply"),
+                    AgentLlmStreamEvent.Completed
+                )
+            }
+        )
+        secondSession.awaitInitialLoad()
+
+        val restored = secondSession.uiState.value
+        assertEquals(firstConvId, restored.currentConversationId)
+        assertEquals(2, restored.messages.size)
+        assertEquals(AgentRole.User, restored.messages[0].role)
+        assertEquals("First prompt", restored.messages[0].content)
+        assertEquals(AgentRole.Assistant, restored.messages[1].role)
+        assertEquals("First reply", restored.messages[1].content)
+
+        // Continue conversation after restart -> new message IDs must not collide
+        secondSession.dispatch(AgentAction.InputChanged("Second prompt"))
+        secondSession.dispatch(AgentAction.SendMessage)
+        secondSession.awaitPendingSend()
+
+        val afterSecondTurn = secondSession.uiState.value.messages
+        assertEquals(4, afterSecondTurn.size)
+        assertEquals(4, afterSecondTurn.map { it.id }.toSet().size)
+        assertFalse(afterSecondTurn[2].id in firstMessageIds)
+        assertFalse(afterSecondTurn[3].id in firstMessageIds)
+
+        // Create new conversation after restart -> ID must not collide with restored one
+        secondSession.dispatch(AgentAction.CreateConversation)
+        assertNotEquals(firstConvId, secondSession.uiState.value.currentConversationId)
+    }
+
+    @Test
+    fun repositoryClearResetsActiveViewModelAndRemovesPersistedHistory() = runBlocking {
+        val repository = InMemoryAgentConversationRepository()
+        val preferencesStore = InMemoryAgentPreferencesStore()
+        val viewModel = createViewModel(
+            repository = repository,
+            preferencesStore = preferencesStore,
+            llmStreamer = { _, _ ->
+                flowOf(
+                    AgentLlmStreamEvent.TextDelta("Secret answer"),
+                    AgentLlmStreamEvent.Completed
+                )
+            }
+        )
+
+        viewModel.dispatch(AgentAction.SelectModel("deep"))
+        viewModel.dispatch(AgentAction.InputChanged("Secret question"))
+        viewModel.dispatch(AgentAction.SendMessage)
+        viewModel.awaitPendingSend()
+        assertEquals(1, repository.snapshotConversationIds().size)
+
+        // Simulate logout clear
+        preferencesStore.clear()
+        repository.clearAll()
+
+        val resetState = viewModel.uiState.value
+        assertTrue(resetState.messages.isEmpty())
+        assertEquals(1, resetState.conversations.size)
+        assertEquals("balanced", resetState.selectedModel.id)
+        assertTrue(repository.snapshotConversationIds().isEmpty())
+
+        // Recreated ViewModel after re-login starts clean
+        val postLogoutViewModel = createViewModel(
+            repository = repository,
+            preferencesStore = preferencesStore
+        )
+        postLogoutViewModel.awaitInitialLoad()
+        assertTrue(postLogoutViewModel.uiState.value.messages.isEmpty())
+        assertEquals(1, postLogoutViewModel.uiState.value.conversations.size)
+        assertEquals("balanced", postLogoutViewModel.uiState.value.selectedModel.id)
     }
 }

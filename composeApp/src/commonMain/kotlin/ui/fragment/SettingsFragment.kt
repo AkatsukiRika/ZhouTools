@@ -45,6 +45,7 @@ import extension.toMonthDayString
 import getAppVersion
 import global.AppColors
 import helper.SyncHelper
+import repository.AgentPersistence
 import helper.WorkHoursHelper
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.DrawableResource
@@ -114,6 +115,7 @@ fun SettingsFragment(
         AppStore.loginUsername = ""
         AppStore.loginPassword = ""
         AppStore.clearCache()
+        AgentPersistence.clearAllAsync()
         SyncHelper.clearPulledFlags()
         navController.navigate(RouteConstants.ROUTE_LOGIN) {
             launchSingleTop = true

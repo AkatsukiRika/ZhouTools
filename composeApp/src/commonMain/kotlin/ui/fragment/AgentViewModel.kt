@@ -18,7 +18,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import logger
+import repository.AgentConversationRepository
+import repository.AgentPersistence
+import repository.AgentPreferencesStore
 import util.TimeUtil
+import kotlin.random.Random
 
 data class AgentState(
     val conversations: List<AgentConversation> = listOf(AgentConversation.initial()),
@@ -44,9 +49,9 @@ data class AgentConversation(
     val updatedAt: Long
 ) {
     companion object {
-        fun initial(): AgentConversation {
+        fun initial(id: String = DEFAULT_AGENT_CONVERSATION_ID): AgentConversation {
             return AgentConversation(
-                id = DEFAULT_AGENT_CONVERSATION_ID,
+                id = id,
                 title = DEFAULT_AGENT_CONVERSATION_TITLE,
                 messages = emptyList(),
                 updatedAt = 0L
@@ -110,26 +115,61 @@ sealed interface AgentAction {
     data class SelectModel(val modelId: String) : AgentAction
 }
 
+private data class MessagePersistenceSnapshot(
+    val conversationId: String,
+    val conversationTitle: String,
+    val updatedAt: Long,
+    val message: AgentMessage?
+)
+
 class AgentViewModel(
     private val llmStreamer: (
         AgentLlmConfig,
         List<AgentLlmMessage>
     ) -> Flow<AgentLlmStreamEvent> = AgentLlmNetworkHelper::streamChatCompletion,
+    private val repository: AgentConversationRepository = AgentPersistence.repository,
+    private val preferencesStore: AgentPreferencesStore = AgentPersistence.preferencesStore,
+    private val clock: () -> Long = TimeUtil::currentTimeMillis,
     private val coroutineScope: CoroutineScope? = null
 ) : ViewModel() {
 
     private val activeScope: CoroutineScope
         get() = coroutineScope ?: viewModelScope
 
-    private val _uiState = MutableStateFlow(AgentState())
-    val uiState: StateFlow<AgentState> = _uiState.asStateFlow()
-
     private var nextMessageId = 1L
     private var nextConversationId = 1L
     private var pendingSendJob: Job? = null
+    private var initialLoadJob: Job? = null
+    private var loadConversationJob: Job? = null
+    private var hasUserMutatedConversations = false
+    private val loadedConversationIds = mutableSetOf<String>()
+
+    private val _uiState = MutableStateFlow(AgentState())
+    val uiState: StateFlow<AgentState> = _uiState.asStateFlow()
+
+    init {
+        val initialConversation = createDraftConversation(updatedAt = 0L)
+        loadedConversationIds.add(initialConversation.id)
+        _uiState.value = AgentState(
+            conversations = listOf(initialConversation),
+            currentConversationId = initialConversation.id,
+            selectedModelId = loadSavedModelId(),
+            messages = emptyList()
+        )
+        observeRepositoryClear()
+        loadInitialData()
+    }
 
     internal suspend fun awaitPendingSend() {
         pendingSendJob?.join()
+    }
+
+    internal suspend fun awaitInitialLoad() {
+        initialLoadJob?.join()
+    }
+
+    internal suspend fun awaitConversationLoad() {
+        loadConversationJob?.join()
     }
 
     fun dispatch(action: AgentAction) {
@@ -164,13 +204,92 @@ class AgentViewModel(
         }
     }
 
-    private fun createConversation() {
-        val conversation = AgentConversation(
-            id = "agent-conversation-${nextConversationId++}",
-            title = DEFAULT_AGENT_CONVERSATION_TITLE,
-            messages = emptyList(),
-            updatedAt = TimeUtil.currentTimeMillis()
+    private fun loadSavedModelId(): String {
+        val savedModelId = runCatching { preferencesStore.getSelectedModelId() }.getOrNull()
+        val availableModels = AgentModel.defaults()
+        return if (savedModelId != null && availableModels.any { it.id == savedModelId }) {
+            savedModelId
+        } else {
+            DEFAULT_AGENT_MODEL_ID
+        }
+    }
+
+    private fun observeRepositoryClear() {
+        activeScope.launch {
+            var lastSeenVersion = repository.clearVersion.value
+            repository.clearVersion.collect { version ->
+                if (version != lastSeenVersion) {
+                    lastSeenVersion = version
+                    resetAfterClear()
+                }
+            }
+        }
+    }
+
+    private fun resetAfterClear() {
+        pendingSendJob?.cancel()
+        pendingSendJob = null
+        loadConversationJob?.cancel()
+        loadConversationJob = null
+        loadedConversationIds.clear()
+        hasUserMutatedConversations = false
+        val freshConversation = createDraftConversation(updatedAt = 0L)
+        loadedConversationIds.add(freshConversation.id)
+        _uiState.value = AgentState(
+            conversations = listOf(freshConversation),
+            currentConversationId = freshConversation.id,
+            selectedModelId = DEFAULT_AGENT_MODEL_ID,
+            messages = emptyList()
         )
+    }
+
+    private fun loadInitialData() {
+        initialLoadJob = activeScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                repository.recoverStaleMessages()
+                val summaries = repository.getConversations()
+                if (summaries.isEmpty()) {
+                    return@launch
+                }
+
+                val mostRecentId = summaries.first().id
+                val mostRecentMessages = repository.getMessages(mostRecentId)
+                val restoredConversations = summaries.map { summary ->
+                    AgentConversation(
+                        id = summary.id,
+                        title = summary.title,
+                        messages = if (summary.id == mostRecentId) mostRecentMessages else emptyList(),
+                        updatedAt = summary.updatedAt
+                    )
+                }
+
+                loadedConversationIds.add(mostRecentId)
+                _uiState.update { current ->
+                    if (!hasUserMutatedConversations) {
+                        current.copy(
+                            conversations = restoredConversations,
+                            currentConversationId = mostRecentId,
+                            messages = mostRecentMessages
+                        )
+                    } else {
+                        val existingIds = current.conversations.mapTo(mutableSetOf()) { it.id }
+                        val merged = (current.conversations + restoredConversations.filterNot { it.id in existingIds })
+                            .sortedByDescending { it.updatedAt }
+                        current.copy(conversations = merged)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.e(e) { "Failed to restore persisted agent conversations" }
+            }
+        }
+    }
+
+    private fun createConversation() {
+        hasUserMutatedConversations = true
+        val conversation = createDraftConversation(updatedAt = clock())
+        loadedConversationIds.add(conversation.id)
         _uiState.update {
             it.copy(
                 conversations = listOf(conversation) + it.conversations,
@@ -184,6 +303,9 @@ class AgentViewModel(
 
     private fun openConversation(conversationId: String) {
         val conversation = _uiState.value.conversations.firstOrNull { it.id == conversationId } ?: return
+        hasUserMutatedConversations = true
+        val alreadyLoaded = conversationId in loadedConversationIds
+
         _uiState.update {
             it.copy(
                 currentConversationId = conversation.id,
@@ -192,6 +314,47 @@ class AgentViewModel(
                 errorMessage = null
             )
         }
+
+        if (alreadyLoaded) {
+            return
+        }
+
+        loadConversationJob?.cancel()
+        loadConversationJob = activeScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                val loadedMessages = repository.getMessages(conversationId)
+                loadedConversationIds.add(conversationId)
+                _uiState.update { current ->
+                    val target = current.conversations.firstOrNull { it.id == conversationId }
+                        ?: return@update current
+                    val mergedMessages = if (target.messages.isEmpty()) {
+                        loadedMessages
+                    } else {
+                        val loadedIds = loadedMessages.mapTo(mutableSetOf()) { it.id }
+                        loadedMessages + target.messages.filterNot { it.id in loadedIds }
+                    }
+                    val updatedConversations = current.conversations.map { item ->
+                        if (item.id == conversationId) {
+                            item.copy(messages = mergedMessages)
+                        } else {
+                            item
+                        }
+                    }
+                    current.copy(
+                        conversations = updatedConversations,
+                        messages = if (current.currentConversationId == conversationId) {
+                            mergedMessages
+                        } else {
+                            current.messages
+                        }
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.e(e) { "Failed to load messages for conversationId=$conversationId" }
+            }
+        }
     }
 
     private fun selectModel(modelId: String) {
@@ -199,6 +362,8 @@ class AgentViewModel(
             return
         }
         _uiState.update { it.copy(selectedModelId = modelId) }
+        runCatching { preferencesStore.setSelectedModelId(modelId) }
+            .onFailure { logger.e(it) { "Failed to persist selected model id=$modelId" } }
     }
 
     private fun sendMessage() {
@@ -212,7 +377,11 @@ class AgentViewModel(
             return
         }
 
+        hasUserMutatedConversations = true
         val targetConversationId = state.currentConversationId
+        loadedConversationIds.add(targetConversationId)
+        val sendClearVersion = repository.clearVersion.value
+
         val userMessage = createMessage(
             role = AgentRole.User,
             content = prompt,
@@ -225,6 +394,7 @@ class AgentViewModel(
             status = AgentMessageStatus.Sending
         )
 
+        var userConversationTitle = DEFAULT_AGENT_CONVERSATION_TITLE
         _uiState.update { current ->
             val baseMessages = current.conversations
                 .firstOrNull { it.id == targetConversationId }
@@ -236,6 +406,10 @@ class AgentViewModel(
                 messages = updatedMessages,
                 updatedAt = userMessage.createdAt
             )
+            userConversationTitle = updatedConversations
+                .firstOrNull { it.id == targetConversationId }
+                ?.title
+                ?: DEFAULT_AGENT_CONVERSATION_TITLE
             current.copy(
                 messages = if (current.currentConversationId == targetConversationId) {
                     updatedMessages
@@ -258,33 +432,73 @@ class AgentViewModel(
 
         pendingSendJob = activeScope.launch(start = CoroutineStart.UNDISPATCHED) {
             var terminated = false
+            var lastDraftPersistAt = clock()
+            var hasPersistedAssistantDraft = false
+
+            persistMessageIfActive(
+                expectedClearVersion = sendClearVersion,
+                snapshot = MessagePersistenceSnapshot(
+                    conversationId = targetConversationId,
+                    conversationTitle = userConversationTitle,
+                    updatedAt = userMessage.createdAt,
+                    message = userMessage
+                )
+            )
+
             try {
                 llmStreamer(config, llmMessages).collect { event ->
                     when (event) {
                         is AgentLlmStreamEvent.TextDelta -> {
                             if (event.delta.isNotEmpty()) {
-                                appendAssistantDelta(
+                                val deltaSnapshot = appendAssistantDelta(
                                     conversationId = targetConversationId,
                                     messageId = assistantPlaceholder.id,
                                     delta = event.delta
                                 )
+                                val draftMessage = deltaSnapshot?.message
+                                val now = deltaSnapshot?.updatedAt ?: clock()
+                                if (
+                                    deltaSnapshot != null &&
+                                    draftMessage != null &&
+                                    draftMessage.content.isNotBlank() &&
+                                    now - lastDraftPersistAt >= STREAM_DRAFT_PERSIST_INTERVAL_MS
+                                ) {
+                                    persistMessageIfActive(
+                                        expectedClearVersion = sendClearVersion,
+                                        snapshot = deltaSnapshot
+                                    )
+                                    lastDraftPersistAt = now
+                                    hasPersistedAssistantDraft = true
+                                }
                             }
                         }
 
                         AgentLlmStreamEvent.Completed -> {
                             terminated = true
-                            completeAssistantMessage(
+                            val completedSnapshot = completeAssistantMessage(
                                 conversationId = targetConversationId,
                                 messageId = assistantPlaceholder.id
                             )
+                            if (completedSnapshot != null) {
+                                persistMessageIfActive(
+                                    expectedClearVersion = sendClearVersion,
+                                    snapshot = completedSnapshot
+                                )
+                            }
                         }
 
                         is AgentLlmStreamEvent.Failure -> {
                             terminated = true
-                            failAssistantMessage(
+                            val failedSnapshot = failAssistantMessage(
                                 conversationId = targetConversationId,
                                 messageId = assistantPlaceholder.id,
                                 errorMessage = event.message
+                            )
+                            persistFailureOutcome(
+                                expectedClearVersion = sendClearVersion,
+                                messageId = assistantPlaceholder.id,
+                                snapshot = failedSnapshot,
+                                hasPersistedAssistantDraft = hasPersistedAssistantDraft
                             )
                         }
                     }
@@ -297,26 +511,98 @@ class AgentViewModel(
                         ?.firstOrNull { it.id == assistantPlaceholder.id }
 
                     if (targetMessage != null && targetMessage.content.isNotBlank()) {
-                        completeAssistantMessage(
+                        val completedSnapshot = completeAssistantMessage(
                             conversationId = targetConversationId,
                             messageId = assistantPlaceholder.id
                         )
+                        if (completedSnapshot != null) {
+                            persistMessageIfActive(
+                                expectedClearVersion = sendClearVersion,
+                                snapshot = completedSnapshot
+                            )
+                        }
                     } else {
-                        failAssistantMessage(
+                        val failedSnapshot = failAssistantMessage(
                             conversationId = targetConversationId,
                             messageId = assistantPlaceholder.id,
                             errorMessage = null
+                        )
+                        persistFailureOutcome(
+                            expectedClearVersion = sendClearVersion,
+                            messageId = assistantPlaceholder.id,
+                            snapshot = failedSnapshot,
+                            hasPersistedAssistantDraft = hasPersistedAssistantDraft
                         )
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                failAssistantMessage(
+                val failedSnapshot = failAssistantMessage(
                     conversationId = targetConversationId,
                     messageId = assistantPlaceholder.id,
                     errorMessage = null
                 )
+                persistFailureOutcome(
+                    expectedClearVersion = sendClearVersion,
+                    messageId = assistantPlaceholder.id,
+                    snapshot = failedSnapshot,
+                    hasPersistedAssistantDraft = hasPersistedAssistantDraft
+                )
+            }
+        }
+    }
+
+    private suspend fun persistMessageIfActive(
+        expectedClearVersion: Long,
+        snapshot: MessagePersistenceSnapshot
+    ) {
+        val message = snapshot.message ?: return
+        if (repository.clearVersion.value != expectedClearVersion) {
+            return
+        }
+        try {
+            repository.saveMessage(
+                conversationId = snapshot.conversationId,
+                conversationTitle = snapshot.conversationTitle,
+                conversationUpdatedAt = snapshot.updatedAt,
+                message = message,
+                expectedClearVersion = expectedClearVersion
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.e(e) { "Failed to persist agent message id=${message.id}" }
+        }
+    }
+
+    private suspend fun persistFailureOutcome(
+        expectedClearVersion: Long,
+        messageId: String,
+        snapshot: MessagePersistenceSnapshot?,
+        hasPersistedAssistantDraft: Boolean
+    ) {
+        if (snapshot == null || repository.clearVersion.value != expectedClearVersion) {
+            return
+        }
+        if (snapshot.message != null) {
+            persistMessageIfActive(
+                expectedClearVersion = expectedClearVersion,
+                snapshot = snapshot
+            )
+        } else if (hasPersistedAssistantDraft) {
+            try {
+                repository.deleteMessage(
+                    conversationId = snapshot.conversationId,
+                    messageId = messageId,
+                    conversationTitle = snapshot.conversationTitle,
+                    conversationUpdatedAt = snapshot.updatedAt,
+                    expectedClearVersion = expectedClearVersion
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.e(e) { "Failed to delete blank assistant draft id=$messageId" }
             }
         }
     }
@@ -330,16 +616,39 @@ class AgentViewModel(
         sendMessage()
     }
 
+    private fun createDraftConversation(updatedAt: Long): AgentConversation {
+        return AgentConversation(
+            id = generateConversationId(),
+            title = DEFAULT_AGENT_CONVERSATION_TITLE,
+            messages = emptyList(),
+            updatedAt = updatedAt
+        )
+    }
+
+    private fun generateConversationId(): String {
+        val timestamp = clock()
+        val sequence = nextConversationId++
+        val randomSuffix = Random.nextInt(100000, 999999)
+        return "agent-conversation-$timestamp-$sequence-$randomSuffix"
+    }
+
+    private fun generateMessageId(): String {
+        val timestamp = clock()
+        val sequence = nextMessageId++
+        val randomSuffix = Random.nextInt(100000, 999999)
+        return "agent-message-$timestamp-$sequence-$randomSuffix"
+    }
+
     private fun createMessage(
         role: AgentRole,
         content: String,
         status: AgentMessageStatus
     ): AgentMessage {
         return AgentMessage(
-            id = "agent-message-${nextMessageId++}",
+            id = generateMessageId(),
             role = role,
             content = content,
-            createdAt = TimeUtil.currentTimeMillis(),
+            createdAt = clock(),
             status = status
         )
     }
@@ -348,14 +657,18 @@ class AgentViewModel(
         conversationId: String,
         messageId: String,
         delta: String
-    ) {
-        val now = TimeUtil.currentTimeMillis()
+    ): MessagePersistenceSnapshot? {
+        val now = clock()
+        var snapshot: MessagePersistenceSnapshot? = null
         _uiState.update { current ->
             val targetConversation = current.conversations.firstOrNull { it.id == conversationId }
                 ?: return@update current
+            var updatedMessage: AgentMessage? = null
             val updatedMessages = targetConversation.messages.map { message ->
                 if (message.id == messageId) {
-                    message.copy(content = message.content + delta)
+                    message.copy(content = message.content + delta).also {
+                        updatedMessage = it
+                    }
                 } else {
                     message
                 }
@@ -364,6 +677,16 @@ class AgentViewModel(
                 conversationId = conversationId,
                 messages = updatedMessages,
                 updatedAt = now
+            )
+            val updatedTitle = updatedConversations
+                .firstOrNull { it.id == conversationId }
+                ?.title
+                ?: targetConversation.title
+            snapshot = MessagePersistenceSnapshot(
+                conversationId = conversationId,
+                conversationTitle = updatedTitle,
+                updatedAt = now,
+                message = updatedMessage
             )
             current.copy(
                 messages = if (current.currentConversationId == conversationId) {
@@ -374,21 +697,26 @@ class AgentViewModel(
                 conversations = updatedConversations
             )
         }
+        return snapshot
     }
 
     private fun completeAssistantMessage(
         conversationId: String,
         messageId: String
-    ) {
-        val now = TimeUtil.currentTimeMillis()
+    ): MessagePersistenceSnapshot? {
+        val now = clock()
+        var snapshot: MessagePersistenceSnapshot? = null
         _uiState.update { current ->
             val targetConversation = current.conversations.firstOrNull { it.id == conversationId }
             if (targetConversation == null) {
                 return@update current.copy(isSending = false, errorMessage = null)
             }
+            var completedMessage: AgentMessage? = null
             val updatedMessages = targetConversation.messages.map { message ->
                 if (message.id == messageId) {
-                    message.copy(status = AgentMessageStatus.Sent)
+                    message.copy(status = AgentMessageStatus.Sent).also {
+                        completedMessage = it
+                    }
                 } else {
                     message
                 }
@@ -397,6 +725,16 @@ class AgentViewModel(
                 conversationId = conversationId,
                 messages = updatedMessages,
                 updatedAt = now
+            )
+            val updatedTitle = updatedConversations
+                .firstOrNull { it.id == conversationId }
+                ?.title
+                ?: targetConversation.title
+            snapshot = MessagePersistenceSnapshot(
+                conversationId = conversationId,
+                conversationTitle = updatedTitle,
+                updatedAt = now,
+                message = completedMessage
             )
             current.copy(
                 messages = if (current.currentConversationId == conversationId) {
@@ -409,14 +747,16 @@ class AgentViewModel(
                 errorMessage = null
             )
         }
+        return snapshot
     }
 
     private fun failAssistantMessage(
         conversationId: String,
         messageId: String,
         errorMessage: String?
-    ) {
-        val now = TimeUtil.currentTimeMillis()
+    ): MessagePersistenceSnapshot? {
+        val now = clock()
+        var snapshot: MessagePersistenceSnapshot? = null
         _uiState.update { current ->
             val targetConversation = current.conversations.firstOrNull { it.id == conversationId }
             if (targetConversation == null) {
@@ -425,19 +765,32 @@ class AgentViewModel(
                     errorMessage = errorMessage ?: AGENT_LLM_REQUEST_FAILED_MESSAGE
                 )
             }
+            var failedMessage: AgentMessage? = null
             val updatedMessages = targetConversation.messages.mapNotNull { message ->
                 if (message.id != messageId) {
                     message
                 } else if (message.content.isBlank()) {
                     null
                 } else {
-                    message.copy(status = AgentMessageStatus.Failed)
+                    message.copy(status = AgentMessageStatus.Failed).also {
+                        failedMessage = it
+                    }
                 }
             }
             val updatedConversations = current.conversations.updateConversation(
                 conversationId = conversationId,
                 messages = updatedMessages,
                 updatedAt = now
+            )
+            val updatedTitle = updatedConversations
+                .firstOrNull { it.id == conversationId }
+                ?.title
+                ?: targetConversation.title
+            snapshot = MessagePersistenceSnapshot(
+                conversationId = conversationId,
+                conversationTitle = updatedTitle,
+                updatedAt = now,
+                message = failedMessage
             )
             current.copy(
                 messages = if (current.currentConversationId == conversationId) {
@@ -450,6 +803,7 @@ class AgentViewModel(
                 errorMessage = errorMessage ?: AGENT_LLM_REQUEST_FAILED_MESSAGE
             )
         }
+        return snapshot
     }
 
     private fun List<AgentMessage>.toLlmMessages(): List<AgentLlmMessage> {
@@ -502,3 +856,4 @@ private const val AGENT_LLM_API_KEY = ""
 private const val AGENT_LLM_BASE_URL = ""
 private const val AGENT_LLM_REQUEST_FAILED_MESSAGE = "LLM request failed."
 private const val MAX_AGENT_CONVERSATION_TITLE_LENGTH = 48
+internal const val STREAM_DRAFT_PERSIST_INTERVAL_MS = 1500L

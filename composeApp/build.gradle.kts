@@ -7,6 +7,8 @@ plugins {
     alias(libs.plugins.compose.compiler)
     kotlin(libs.plugins.serialization.get().pluginId).version(libs.versions.serialization)
     alias(libs.plugins.googleServices)
+    alias(libs.plugins.ksp)
+    alias(libs.plugins.androidx.room)
 }
 
 compose.resources {
@@ -71,6 +73,9 @@ kotlin {
             // Markdown
             implementation(libs.markdown.renderer)
             implementation(libs.highlights)
+            // Room KMP
+            implementation(libs.androidx.room.runtime)
+            implementation(libs.androidx.sqlite.bundled)
         }
         commonTest.dependencies {
             implementation(libs.kotlin.test)
@@ -118,4 +123,15 @@ android {
             true
         }
     }
+}
+
+room {
+    schemaDirectory("$projectDir/schemas")
+}
+
+dependencies {
+    add("kspAndroid", libs.androidx.room.compiler)
+    add("kspIosX64", libs.androidx.room.compiler)
+    add("kspIosArm64", libs.androidx.room.compiler)
+    add("kspIosSimulatorArm64", libs.androidx.room.compiler)
 }

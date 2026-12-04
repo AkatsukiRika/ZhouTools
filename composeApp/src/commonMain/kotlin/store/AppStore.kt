@@ -19,6 +19,7 @@ object AppStore : KotStoreModel(storeName = PREFERENCES_NAME) {
     var totalDepositGoal by longStore(key = "total_deposit_goal", default = 0L)
     var isCurrentBalanceSet by booleanStore(key = "is_current_balance_set", default = false)
     var currentBalance by longStore(key = "current_balance", default = 0L)
+    var agentSelectedModelId by stringStore(key = "agent_selected_model_id", default = "")
 
     fun clearCache() {
         customServerUrl = ""
@@ -30,6 +31,7 @@ object AppStore : KotStoreModel(storeName = PREFERENCES_NAME) {
         totalDepositGoal = 0L
         isCurrentBalanceSet = false
         currentBalance = 0L
+        agentSelectedModelId = ""
         AppFlowStore.clearCache()
     }
 

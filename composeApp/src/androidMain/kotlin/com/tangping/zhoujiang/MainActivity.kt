@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.view.WindowCompat
 import com.tangping.kotstore.KotStoreAndroidBase
+import database.agent.AgentDatabaseAndroidBase
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -30,6 +31,7 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         MainActivity.window = window
         KotStoreAndroidBase.init(this)
+        AgentDatabaseAndroidBase.init(this)
         imagePickerLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
             onImagePicked?.invoke(uri?.toString())
             onImagePicked = null
