@@ -420,4 +420,130 @@ class MarkdownHelperTest {
         assertEquals("长度: 3", replaced.text)
         assertTrue(replaced.spanStyles.isEmpty())
     }
+
+    @Test
+    fun inlineCodeHelperExtractsCommonMarkCodeSpansAndProtectsBoundarySpaces() {
+        val md = "核心思路和`std::collections::LinkedList`一样，还有 `` `quoted` ``、``  padded  ``、`a\nb` 以及 ```triple```。"
+        val tree = parser.buildMarkdownTreeFromString(md)
+        val codeSpans = collectNodes(tree, MarkdownElementTypes.CODE_SPAN)
+        assertEquals(5, codeSpans.size)
+
+        assertEquals(
+            "std::collections::LinkedList",
+            MarkdownInlineCodeHelper.extractInlineCodeText(md, codeSpans[0])
+        )
+        assertEquals(
+            "`quoted`",
+            MarkdownInlineCodeHelper.extractInlineCodeText(md, codeSpans[1])
+        )
+        assertEquals(
+            "${MarkdownInlineCodeHelper.NO_BREAK_SPACE}padded${MarkdownInlineCodeHelper.NO_BREAK_SPACE}",
+            MarkdownInlineCodeHelper.extractInlineCodeText(md, codeSpans[2])
+        )
+        assertEquals(
+            "a b",
+            MarkdownInlineCodeHelper.extractInlineCodeText(md, codeSpans[3])
+        )
+        assertEquals(
+            "triple",
+            MarkdownInlineCodeHelper.extractInlineCodeText(md, codeSpans[4])
+        )
+    }
+
+    @Test
+    fun inlineCodeHelperBreakOpportunitiesRespectCjkBracketsAndPunctuation() {
+        val md = "核心思路和`LinkedList`一样（`next`、`prev`）用 `Box`："
+        val tree = parser.buildMarkdownTreeFromString(md)
+        val codeSpans = collectNodes(tree, MarkdownElementTypes.CODE_SPAN)
+        assertEquals(4, codeSpans.size)
+
+        // 和`LinkedList`一样 -> allow break before and after
+        assertTrue(MarkdownInlineCodeHelper.shouldInsertLeadingBreakOpportunity(md, codeSpans[0].startOffset))
+        assertTrue(MarkdownInlineCodeHelper.shouldInsertTrailingBreakOpportunity(md, codeSpans[0].endOffset))
+
+        // （`next`、 -> keep opening bracket attached before, keep punctuation attached after
+        assertTrue(!MarkdownInlineCodeHelper.shouldInsertLeadingBreakOpportunity(md, codeSpans[1].startOffset))
+        assertTrue(!MarkdownInlineCodeHelper.shouldInsertTrailingBreakOpportunity(md, codeSpans[1].endOffset))
+
+        // 、`prev`） -> allow break after enumeration comma, keep closing bracket attached after
+        assertTrue(MarkdownInlineCodeHelper.shouldInsertLeadingBreakOpportunity(md, codeSpans[2].startOffset))
+        assertTrue(!MarkdownInlineCodeHelper.shouldInsertTrailingBreakOpportunity(md, codeSpans[2].endOffset))
+
+        // 用 `Box`： -> preceding ASCII space needs no ZWSP, trailing colon stays attached
+        assertTrue(!MarkdownInlineCodeHelper.shouldInsertLeadingBreakOpportunity(md, codeSpans[3].startOffset))
+        assertTrue(!MarkdownInlineCodeHelper.shouldInsertTrailingBreakOpportunity(md, codeSpans[3].endOffset))
+    }
+
+    @Test
+    fun computeLineSpanSegmentsFixesLineEndWrapAndSkipsBlankFragments() {
+        val nbsp = MarkdownInlineCodeHelper.NO_BREAK_SPACE
+
+        // Case 1: Inline code ends right at the end of line 0 (`endOffset == lineStart(1)`).
+        // Compose's getLineForOffset(endOffset) returns line 1; our helper must NOT emit an empty box on line 1.
+        // Line 0: [0, 12) = "abc " + "\u00A0std::deque\u00A0" -> length 4 + 12 = 16
+        // Line 1: [16, 24) = ": rest!!"
+        val text1 = "abc ${nbsp}std::deque${nbsp}: rest!!"
+        val spanStart1 = 4
+        val spanEnd1 = 16 // exclusive, equals line 1 start!
+        val segments1 = MarkdownInlineCodeHelper.computeLineSpanSegments(
+            text = text1,
+            spanStart = spanStart1,
+            spanEnd = spanEnd1,
+            lineForOffset = { offset -> if (offset < 16) 0 else 1 },
+            lineStartForLine = { line -> if (line == 0) 0 else 16 },
+            lineVisibleEndForLine = { line -> if (line == 0) 16 else text1.length }
+        )
+        assertEquals(1, segments1.size)
+        assertEquals(MarkdownInlineCodeHelper.LineSegment(lineIndex = 0, startOffset = 4, endOffset = 16), segments1[0])
+
+        // Case 2: Blank-only leading/trailing fragment on an adjacent line is skipped completely.
+        // Line 0: [0, 6) = "核心思路和 " (offset 5 is trailing space inside span)
+        // Line 1: [6, 17) = "LinkedList " (offsets 6..16)
+        // Line 2: [17, 22) = " 一样啦!" (offset 17 is leading space inside span)
+        val text2 = "核心思路和 LinkedList  一样啦!"
+        val segments2 = MarkdownInlineCodeHelper.computeLineSpanSegments(
+            text = text2,
+            spanStart = 5,
+            spanEnd = 18,
+            lineForOffset = { offset ->
+                when {
+                    offset < 6 -> 0
+                    offset < 17 -> 1
+                    else -> 2
+                }
+            },
+            lineStartForLine = { line ->
+                when (line) {
+                    0 -> 0
+                    1 -> 6
+                    else -> 17
+                }
+            },
+            lineVisibleEndForLine = { line ->
+                when (line) {
+                    0 -> 6
+                    1 -> 16
+                    else -> text2.length
+                }
+            }
+        )
+        assertEquals(1, segments2.size)
+        assertEquals(MarkdownInlineCodeHelper.LineSegment(lineIndex = 1, startOffset = 6, endOffset = 16), segments2[0])
+
+        // Case 3: Genuine multi-line inline code span preserves both visible lines.
+        // Line 0: [0, 10) = "\u00A0cargo run"
+        // Line 1: [10, 20) = " --release\u00A0"
+        val text3 = "${nbsp}cargo run --release${nbsp}"
+        val segments3 = MarkdownInlineCodeHelper.computeLineSpanSegments(
+            text = text3,
+            spanStart = 0,
+            spanEnd = text3.length,
+            lineForOffset = { offset -> if (offset < 10) 0 else 1 },
+            lineStartForLine = { line -> if (line == 0) 0 else 10 },
+            lineVisibleEndForLine = { line -> if (line == 0) 10 else text3.length }
+        )
+        assertEquals(2, segments3.size)
+        assertEquals(MarkdownInlineCodeHelper.LineSegment(lineIndex = 0, startOffset = 0, endOffset = 10), segments3[0])
+        assertEquals(MarkdownInlineCodeHelper.LineSegment(lineIndex = 1, startOffset = 10, endOffset = text3.length), segments3[1])
+    }
 }

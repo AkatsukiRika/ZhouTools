@@ -19,6 +19,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,7 +38,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -57,9 +57,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -440,44 +440,84 @@ private fun ChatContent(
     }
 
     val listState = rememberLazyListState()
+    val isUserDragged by listState.interactionSource.collectIsDraggedAsState()
     var autoScrollPinned by remember(conversationId) { mutableStateOf(true) }
-    var isProgrammaticScroll by remember(conversationId) { mutableStateOf(false) }
-    val lastMessage = messages.lastOrNull()
-    val lastMessageId = lastMessage?.id
-    val lastMessageLength = lastMessage?.content?.length ?: 0
+    var hasActiveUserScroll by remember(conversationId) { mutableStateOf(false) }
+    val currentMessagesCount by rememberUpdatedState(messages.size)
+    val lastMessageId = messages.lastOrNull()?.id
 
     LaunchedEffect(listState, conversationId) {
-        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }
-            .collect { (scrolling, canScrollForward) ->
-                if (!canScrollForward) {
-                    autoScrollPinned = true
-                } else if (scrolling && !isProgrammaticScroll) {
+        snapshotFlow {
+            Triple(
+                isUserDragged,
+                listState.isScrollInProgress,
+                listState.canScrollForward
+            )
+        }.collect { (dragged, scrolling, canScrollForward) ->
+            if (dragged) {
+                hasActiveUserScroll = true
+                if (canScrollForward) {
                     autoScrollPinned = false
                 }
-            }
-    }
-
-    LaunchedEffect(conversationId, messages.size, lastMessageId) {
-        if (messages.isNotEmpty()) {
-            autoScrollPinned = true
-            withFrameNanos { }
-            isProgrammaticScroll = true
-            try {
-                listState.scrollToBottom(messages.lastIndex)
-            } finally {
-                isProgrammaticScroll = false
+            } else if (hasActiveUserScroll) {
+                if (canScrollForward) {
+                    autoScrollPinned = false
+                }
+                if (!scrolling) {
+                    hasActiveUserScroll = false
+                    if (!canScrollForward) {
+                        autoScrollPinned = true
+                    }
+                }
+            } else if (!scrolling && !canScrollForward) {
+                autoScrollPinned = true
             }
         }
     }
 
-    LaunchedEffect(lastMessageId, lastMessageLength) {
-        if (messages.isNotEmpty() && autoScrollPinned && (!listState.isScrollInProgress || isProgrammaticScroll)) {
-            withFrameNanos { }
-            isProgrammaticScroll = true
-            try {
-                listState.scrollToBottom(messages.lastIndex)
-            } finally {
-                isProgrammaticScroll = false
+    LaunchedEffect(conversationId, messages.size, lastMessageId) {
+        if (messages.isNotEmpty()) {
+            hasActiveUserScroll = false
+            autoScrollPinned = true
+        }
+    }
+
+    LaunchedEffect(listState, conversationId) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()
+            BottomScrollSnapshot(
+                totalItemsCount = info.totalItemsCount,
+                expectedLastIndex = currentMessagesCount - 1,
+                firstVisibleIndex = listState.firstVisibleItemIndex,
+                firstVisibleScrollOffset = listState.firstVisibleItemScrollOffset,
+                lastVisibleIndex = lastVisible?.index,
+                lastVisibleSize = lastVisible?.size ?: 0,
+                lastVisibleBottom = lastVisible?.let { it.offset + it.size } ?: 0,
+                viewportEndOffset = info.viewportEndOffset,
+                afterContentPadding = info.afterContentPadding,
+                canScrollForward = listState.canScrollForward,
+                shouldAutoScroll = autoScrollPinned && !isUserDragged && !hasActiveUserScroll
+            )
+        }.collect { snapshot ->
+            if (!snapshot.shouldAutoScroll) return@collect
+            val targetLastIndex = minOf(snapshot.totalItemsCount - 1, snapshot.expectedLastIndex)
+            if (targetLastIndex < 0) return@collect
+
+            val lastVisibleIndex = snapshot.lastVisibleIndex
+            if (lastVisibleIndex == null || lastVisibleIndex < targetLastIndex) {
+                listState.scrollToItem(targetLastIndex)
+            } else {
+                val overflow = calculateBottomOverflowPx(
+                    lastVisibleIndex = lastVisibleIndex,
+                    lastVisibleBottom = snapshot.lastVisibleBottom,
+                    targetLastIndex = targetLastIndex,
+                    viewportEndOffset = snapshot.viewportEndOffset,
+                    afterContentPadding = snapshot.afterContentPadding
+                )
+                if (overflow > 0 && snapshot.canScrollForward) {
+                    listState.scrollBy(overflow.toFloat())
+                }
             }
         }
     }
@@ -516,21 +556,32 @@ private fun ChatContent(
     }
 }
 
-private suspend fun LazyListState.scrollToBottom(lastIndex: Int) {
-    if (lastIndex < 0) return
-    val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()
-    if (lastVisible == null || lastVisible.index < lastIndex) {
-        scrollToItem(lastIndex)
-        withFrameNanos { }
+private data class BottomScrollSnapshot(
+    val totalItemsCount: Int,
+    val expectedLastIndex: Int,
+    val firstVisibleIndex: Int,
+    val firstVisibleScrollOffset: Int,
+    val lastVisibleIndex: Int?,
+    val lastVisibleSize: Int,
+    val lastVisibleBottom: Int,
+    val viewportEndOffset: Int,
+    val afterContentPadding: Int,
+    val canScrollForward: Boolean,
+    val shouldAutoScroll: Boolean
+)
+
+internal fun calculateBottomOverflowPx(
+    lastVisibleIndex: Int?,
+    lastVisibleBottom: Int,
+    targetLastIndex: Int,
+    viewportEndOffset: Int,
+    afterContentPadding: Int
+): Int {
+    if (targetLastIndex < 0 || lastVisibleIndex == null || lastVisibleIndex != targetLastIndex) {
+        return 0
     }
-    val updatedLastVisible = layoutInfo.visibleItemsInfo.lastOrNull()
-    if (updatedLastVisible != null && updatedLastVisible.index == lastIndex) {
-        val viewportEnd = layoutInfo.viewportEndOffset - layoutInfo.afterContentPadding
-        val overflow = (updatedLastVisible.offset + updatedLastVisible.size) - viewportEnd
-        if (overflow > 0) {
-            scrollBy(overflow.toFloat())
-        }
-    }
+    val viewportContentEnd = viewportEndOffset - afterContentPadding
+    return (lastVisibleBottom - viewportContentEnd).coerceAtLeast(0)
 }
 
 @Composable
@@ -734,7 +785,7 @@ private fun AssistantMessageText(
             .combinedClickable(
                 enabled = text.isNotBlank(),
                 interactionSource = interactionSource,
-                indication = ripple(),
+                indication = null,
                 onClick = { hideSoftwareKeyboard() },
                 onLongClick = { menuExpanded = true }
             )

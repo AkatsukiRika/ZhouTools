@@ -59,12 +59,12 @@ import com.mikepenz.markdown.compose.elements.MarkdownTable
 import com.mikepenz.markdown.compose.elements.MarkdownTableHeader
 import com.mikepenz.markdown.compose.elements.MarkdownTableRow
 import com.mikepenz.markdown.compose.extendedspans.ExtendedSpans
-import com.mikepenz.markdown.compose.extendedspans.RoundedCornerSpanPainter
 import com.mikepenz.markdown.model.DefaultMarkdownColors
 import com.mikepenz.markdown.model.DefaultMarkdownTypography
 import com.mikepenz.markdown.model.MarkdownColors
 import com.mikepenz.markdown.model.MarkdownTypography
 import com.mikepenz.markdown.model.State
+import com.mikepenz.markdown.model.markdownAnimations
 import com.mikepenz.markdown.model.markdownAnnotator
 import com.mikepenz.markdown.model.markdownDimens
 import com.mikepenz.markdown.model.markdownExtendedSpans
@@ -144,33 +144,72 @@ fun MarkdownRenderer(
     val extendedSpans = markdownExtendedSpans {
         remember {
             ExtendedSpans(
-                RoundedCornerSpanPainter(
+                SafeRoundedCornerSpanPainter(
                     cornerRadius = 5.sp,
-                    padding = RoundedCornerSpanPainter.TextPaddingValues(horizontal = 3.sp, vertical = 1.5.sp),
-                    topMargin = 1.sp,
-                    bottomMargin = 1.sp
+                    padding = SafeRoundedCornerSpanPainter.TextPaddingValues(
+                        horizontal = 0.5.sp,
+                        vertical = 0.5.sp
+                    ),
+                    topMargin = 1.5.sp,
+                    bottomMargin = 1.5.sp
                 )
             )
         }
     }
-    val annotator = remember(typography) {
+    val animations = markdownAnimations(
+        animateTextSize = { this }
+    )
+    val inlineCodeSpanStyle = remember(typography, style) {
+        typography.inlineCode.copy(background = style.inlineCodeBackgroundColor).toSpanStyle()
+    }
+    val inlineCodePaddingSpanStyle = remember(style) {
+        SpanStyle(
+            fontFamily = FontFamily.Default,
+            fontSize = style.inlineCodeFontSize
+        )
+    }
+    val annotator = remember(typography, style, inlineCodeSpanStyle, inlineCodePaddingSpanStyle) {
         markdownAnnotator(
             annotate = { content, child ->
-                if (child.type == MarkdownElementTypes.IMAGE) {
-                    val imageRef = MarkdownLinkHelper.extractImageReference(content, child)
-                    val destination = imageRef.sanitizedDestination
-                    if (destination != null) {
-                        withLink(LinkAnnotation.Url(destination, typography.textLink)) {
-                            append(imageRef.label)
+                when (child.type) {
+                    MarkdownElementTypes.IMAGE -> {
+                        val imageRef = MarkdownLinkHelper.extractImageReference(content, child)
+                        val destination = imageRef.sanitizedDestination
+                        if (destination != null) {
+                            withLink(LinkAnnotation.Url(destination, typography.textLink)) {
+                                append(imageRef.label)
+                            }
+                        } else {
+                            withStyle(SpanStyle(color = style.secondaryTextColor)) {
+                                append(imageRef.label)
+                            }
                         }
-                    } else {
-                        withStyle(SpanStyle(color = style.secondaryTextColor)) {
-                            append(imageRef.label)
-                        }
+                        true
                     }
-                    true
-                } else {
-                    false
+
+                    MarkdownElementTypes.CODE_SPAN -> {
+                        val codeText = MarkdownInlineCodeHelper.extractInlineCodeText(content, child)
+                        if (codeText.isNotEmpty()) {
+                            if (MarkdownInlineCodeHelper.shouldInsertLeadingBreakOpportunity(content, child.startOffset)) {
+                                append(MarkdownInlineCodeHelper.ZERO_WIDTH_SPACE)
+                            }
+                            withStyle(inlineCodeSpanStyle) {
+                                withStyle(inlineCodePaddingSpanStyle) {
+                                    append(MarkdownInlineCodeHelper.NO_BREAK_SPACE)
+                                }
+                                append(codeText)
+                                withStyle(inlineCodePaddingSpanStyle) {
+                                    append(MarkdownInlineCodeHelper.NO_BREAK_SPACE)
+                                }
+                            }
+                            if (MarkdownInlineCodeHelper.shouldInsertTrailingBreakOpportunity(content, child.endOffset)) {
+                                append(MarkdownInlineCodeHelper.ZERO_WIDTH_SPACE)
+                            }
+                        }
+                        true
+                    }
+
+                    else -> false
                 }
             }
         )
@@ -206,6 +245,7 @@ fun MarkdownRenderer(
             annotator = annotator,
             extendedSpans = extendedSpans,
             components = components,
+            animations = animations,
             loading = { mod ->
                 val fallbackSuccess = retainedSuccessState?.takeIf { prev ->
                     isStreaming || normalizedContent.startsWith(prev.content.take(64))
