@@ -1,4 +1,4 @@
-package ui.fragment
+package ui.fragment.agent
 
 internal data class ScrollbarMetrics(
     val scrollProgress: Float,

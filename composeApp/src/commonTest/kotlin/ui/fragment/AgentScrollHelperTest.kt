@@ -1,5 +1,8 @@
 package ui.fragment
 
+import ui.fragment.agent.calculateBottomOverflowPx
+import ui.fragment.agent.calculateScrollbarMetrics
+
 import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
