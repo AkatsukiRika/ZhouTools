@@ -22,7 +22,6 @@ object AppStore : KotStoreModel(storeName = PREFERENCES_NAME) {
     var agentSelectedModelId by stringStore(key = "agent_selected_model_id", default = "")
 
     fun clearCache() {
-        customServerUrl = ""
         timeCards = "{}"
         memos = "{}"
         schedules = "{}"
