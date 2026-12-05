@@ -161,6 +161,9 @@
     <string name="agent_empty_title">How can I help you today?</string>
     <string name="agent_empty_subtitle">Start a conversation with our cutting-edge Agent.</string>
     <string name="agent_thinking">Thinking…</string>
+    <string name="agent_login_required">Please log in to use Agent.</string>
+    <string name="agent_not_qualified">Your account is not qualified to use AI features.</string>
+    <string name="agent_refresh">Refresh</string>
     <string name="copy">Copy</string>
     <string name="copied">Copied</string>
 </resources>

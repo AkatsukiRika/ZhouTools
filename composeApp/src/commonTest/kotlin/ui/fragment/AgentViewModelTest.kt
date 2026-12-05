@@ -1,10 +1,13 @@
 package ui.fragment
 
 import helper.AgentLlmConfig
+import helper.AgentLlmErrorType
 import helper.AgentLlmMessage
-import helper.AgentLlmProtocol
+import helper.AgentLlmNetworkHelper
 import helper.AgentLlmRole
 import helper.AgentLlmStreamEvent
+import helper.AgentModelsResult
+import helper.AgentRemoteModel
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -175,10 +178,26 @@ class AgentViewModelTest {
         }
     }
 
+    private fun defaultRemoteModelsResult(
+        isAiQualified: Boolean = true
+    ): AgentModelsResult.Success = AgentModelsResult.Success(
+        isAiQualified = isAiQualified,
+        models = listOf(
+            AgentRemoteModel(id = "fast", displayName = "Fast"),
+            AgentRemoteModel(id = "balanced", displayName = "Balanced"),
+            AgentRemoteModel(id = "deep", displayName = "Deep")
+        )
+    )
+
     private fun createViewModel(
         llmStreamer: (AgentLlmConfig, List<AgentLlmMessage>) -> kotlinx.coroutines.flow.Flow<AgentLlmStreamEvent> = { _, _ ->
             flowOf(AgentLlmStreamEvent.Completed)
         },
+        modelsFetcher: suspend (String, String) -> AgentModelsResult = { _, _ ->
+            defaultRemoteModelsResult(isAiQualified = true)
+        },
+        tokenProvider: () -> String = { "test-jwt-token" },
+        baseUrlProvider: () -> String = { "https://www.tang-ping.top" },
         repository: AgentConversationRepository = InMemoryAgentConversationRepository(),
         preferencesStore: AgentPreferencesStore = InMemoryAgentPreferencesStore(),
         clock: () -> Long = { 1000L },
@@ -186,6 +205,9 @@ class AgentViewModelTest {
     ): AgentViewModel {
         return AgentViewModel(
             llmStreamer = llmStreamer,
+            modelsFetcher = modelsFetcher,
+            tokenProvider = tokenProvider,
+            baseUrlProvider = baseUrlProvider,
             repository = repository,
             preferencesStore = preferencesStore,
             clock = clock,
@@ -194,29 +216,185 @@ class AgentViewModelTest {
     }
 
     @Test
-    fun initialStateHasEmptyMessagesAndEmptyInput() {
+    fun initialStateHasEmptyMessagesQualifiedStatusAndDefaultModelTiers() = runBlocking {
         val viewModel = createViewModel()
+        viewModel.awaitModelsLoad()
 
         val state = viewModel.uiState.value
 
         assertEquals("", state.inputText)
         assertFalse(state.isSending)
         assertFalse(state.isThinking)
+        assertFalse(state.requiresLogin)
+        assertEquals(true, state.isAiQualified)
+        assertTrue(state.canSend)
         assertNull(state.errorMessage)
         assertEquals(1, state.conversations.size)
         assertEquals(state.conversations.first().id, state.currentConversationId)
+        assertEquals("balanced", state.selectedModel.id)
         assertEquals("Balanced", state.selectedModel.displayName)
-        assertEquals("claude-sonnet-5-5", state.selectedModel.llmModelId)
         assertTrue(state.messages.isEmpty())
     }
 
     @Test
-    fun defaultModelsMapToClaudeModels() {
+    fun defaultModelsExposeServerTierIdsOnly() {
         val models = AgentModel.defaults()
 
-        assertEquals("claude-haiku-5-5", models.first { it.id == "fast" }.llmModelId)
-        assertEquals("claude-sonnet-5-5", models.first { it.id == "balanced" }.llmModelId)
-        assertEquals("claude-opus-5-5", models.first { it.id == "deep" }.llmModelId)
+        assertEquals(listOf("fast", "balanced", "deep"), models.map { it.id })
+        assertEquals(listOf("Fast", "Balanced", "Deep"), models.map { it.displayName })
+    }
+
+    @Test
+    fun startupFetchesRemoteModelsAndResolvesSelectedModelFallback() = runBlocking {
+        val preferencesStore = InMemoryAgentPreferencesStore(selectedModelId = "deep")
+        val viewModel = createViewModel(
+            preferencesStore = preferencesStore,
+            modelsFetcher = { _, _ ->
+                AgentModelsResult.Success(
+                    isAiQualified = true,
+                    models = listOf(
+                        AgentRemoteModel(id = "fast", displayName = "Fast Tier"),
+                        AgentRemoteModel(id = "balanced", displayName = "Balanced Tier")
+                    )
+                )
+            }
+        )
+        viewModel.awaitModelsLoad()
+
+        val state = viewModel.uiState.value
+        assertEquals(listOf("fast", "balanced"), state.availableModels.map { it.id })
+        assertEquals("Balanced Tier", state.selectedModel.displayName)
+        assertEquals("balanced", state.selectedModelId)
+    }
+
+    @Test
+    fun blankTokenRequiresLoginWithoutCallingServerAndPreservesInputOnSend() = runBlocking {
+        var modelsCalled = false
+        var chatCalled = false
+        val viewModel = createViewModel(
+            tokenProvider = { "" },
+            modelsFetcher = { _, _ ->
+                modelsCalled = true
+                defaultRemoteModelsResult()
+            },
+            llmStreamer = { _, _ ->
+                chatCalled = true
+                flowOf(AgentLlmStreamEvent.Completed)
+            }
+        )
+
+        val initial = viewModel.uiState.value
+        assertFalse(modelsCalled)
+        assertTrue(initial.requiresLogin)
+        assertFalse(initial.canSend)
+        assertEquals(AgentLlmErrorType.Unauthorized, initial.errorType)
+        assertEquals(AgentLlmNetworkHelper.LOGIN_REQUIRED_MESSAGE, initial.errorMessage)
+
+        viewModel.dispatch(AgentAction.InputChanged("Hello"))
+        viewModel.dispatch(AgentAction.SendMessage)
+
+        val afterSend = viewModel.uiState.value
+        assertFalse(chatCalled)
+        assertEquals("Hello", afterSend.inputText)
+        assertTrue(afterSend.messages.isEmpty())
+    }
+
+    @Test
+    fun unqualifiedUserCannotSendUntilRefreshConfirmsQualification() = runBlocking {
+        var qualified = false
+        var chatCalled = false
+        val viewModel = createViewModel(
+            modelsFetcher = { _, _ -> defaultRemoteModelsResult(isAiQualified = qualified) },
+            llmStreamer = { _, _ ->
+                chatCalled = true
+                flowOf(
+                    AgentLlmStreamEvent.TextDelta("Welcome!"),
+                    AgentLlmStreamEvent.Completed
+                )
+            }
+        )
+        viewModel.awaitModelsLoad()
+
+        assertEquals(false, viewModel.uiState.value.isAiQualified)
+        assertFalse(viewModel.uiState.value.canSend)
+
+        viewModel.dispatch(AgentAction.InputChanged("Can I chat?"))
+        viewModel.dispatch(AgentAction.SendMessage)
+
+        assertFalse(chatCalled)
+        assertEquals("Can I chat?", viewModel.uiState.value.inputText)
+        assertTrue(viewModel.uiState.value.messages.isEmpty())
+
+        qualified = true
+        viewModel.dispatch(AgentAction.RefreshModels(force = true))
+        viewModel.awaitModelsLoad()
+
+        assertEquals(true, viewModel.uiState.value.isAiQualified)
+        assertTrue(viewModel.uiState.value.canSend)
+        assertNull(viewModel.uiState.value.errorMessage)
+
+        viewModel.dispatch(AgentAction.SendMessage)
+        viewModel.awaitPendingSend()
+
+        assertTrue(chatCalled)
+        assertEquals("Welcome!", viewModel.uiState.value.messages[1].content)
+    }
+
+    @Test
+    fun modelsFetch401SetsRequiresLoginAndNetworkErrorKeepsFallbackModels() = runBlocking {
+        val unauthorizedVm = createViewModel(
+            modelsFetcher = { _, _ ->
+                AgentModelsResult.Failure(
+                    message = "invalid or expired token",
+                    type = AgentLlmErrorType.Unauthorized
+                )
+            }
+        )
+        unauthorizedVm.awaitModelsLoad()
+
+        assertTrue(unauthorizedVm.uiState.value.requiresLogin)
+        assertFalse(unauthorizedVm.uiState.value.canSend)
+        assertEquals(AgentLlmErrorType.Unauthorized, unauthorizedVm.uiState.value.errorType)
+        assertEquals(AgentLlmNetworkHelper.SESSION_EXPIRED_MESSAGE, unauthorizedVm.uiState.value.errorMessage)
+
+        val offlineVm = createViewModel(
+            modelsFetcher = { _, _ ->
+                AgentModelsResult.Failure(
+                    message = "LLM request failed.",
+                    type = AgentLlmErrorType.Network
+                )
+            }
+        )
+        offlineVm.awaitModelsLoad()
+
+        assertFalse(offlineVm.uiState.value.requiresLogin)
+        assertNull(offlineVm.uiState.value.isAiQualified)
+        assertTrue(offlineVm.uiState.value.canSend)
+        assertEquals(listOf("fast", "balanced", "deep"), offlineVm.uiState.value.availableModels.map { it.id })
+    }
+
+    @Test
+    fun refreshModelsSkipsWhenUnchangedAndRefetchesWhenServerUrlChanges() = runBlocking {
+        var currentBaseUrl = "https://www.tang-ping.top"
+        val fetchedUrls = mutableListOf<String>()
+        val viewModel = createViewModel(
+            baseUrlProvider = { currentBaseUrl },
+            modelsFetcher = { _, url ->
+                fetchedUrls.add(url)
+                defaultRemoteModelsResult(isAiQualified = true)
+            }
+        )
+        viewModel.awaitModelsLoad()
+        assertEquals(listOf("https://www.tang-ping.top"), fetchedUrls)
+
+        viewModel.dispatch(AgentAction.RefreshModels(force = false))
+        viewModel.awaitModelsLoad()
+        assertEquals(listOf("https://www.tang-ping.top"), fetchedUrls)
+
+        currentBaseUrl = "http://localhost:2096"
+        viewModel.dispatch(AgentAction.RefreshModels(force = false))
+        viewModel.awaitModelsLoad()
+        assertEquals(listOf("https://www.tang-ping.top", "http://localhost:2096"), fetchedUrls)
     }
 
     @Test
@@ -325,10 +503,12 @@ class AgentViewModelTest {
     }
 
     @Test
-    fun sendMessagePassesSelectedClaudeModelToLlmStreamer() = runBlocking {
+    fun sendMessagePassesSelectedTierModelJwtAndBaseUrlToServerStreamer() = runBlocking {
         var capturedConfig: AgentLlmConfig? = null
         var capturedMessages: List<AgentLlmMessage> = emptyList()
         val viewModel = createViewModel(
+            tokenProvider = { "jwt-xyz" },
+            baseUrlProvider = { "http://localhost:2096" },
             llmStreamer = { config, messages ->
                 capturedConfig = config
                 capturedMessages = messages
@@ -344,11 +524,72 @@ class AgentViewModelTest {
         viewModel.dispatch(AgentAction.SendMessage)
         viewModel.awaitPendingSend()
 
-        assertEquals("claude-opus-5-5", capturedConfig?.model)
-        assertEquals(AgentLlmProtocol.Anthropic, capturedConfig?.protocol)
+        assertEquals("deep", capturedConfig?.modelId)
+        assertEquals("jwt-xyz", capturedConfig?.token)
+        assertEquals("http://localhost:2096", capturedConfig?.baseUrl)
         assertEquals(1, capturedMessages.size)
         assertEquals(AgentLlmRole.User, capturedMessages.first().role)
         assertEquals("Think deeply", capturedMessages.first().content)
+    }
+
+    @Test
+    fun sendFailureMaps401And403And413And429And503ToStructuredState() = runBlocking {
+        val unauthorizedVm = createViewModel(
+            llmStreamer = { _, _ ->
+                flowOf(AgentLlmStreamEvent.Failure("invalid or expired token", AgentLlmErrorType.Unauthorized))
+            }
+        )
+        unauthorizedVm.dispatch(AgentAction.InputChanged("Hello"))
+        unauthorizedVm.dispatch(AgentAction.SendMessage)
+        unauthorizedVm.awaitPendingSend()
+        assertTrue(unauthorizedVm.uiState.value.requiresLogin)
+        assertEquals(AgentLlmErrorType.Unauthorized, unauthorizedVm.uiState.value.errorType)
+        assertEquals(AgentLlmNetworkHelper.SESSION_EXPIRED_MESSAGE, unauthorizedVm.uiState.value.errorMessage)
+
+        val unqualifiedVm = createViewModel(
+            llmStreamer = { _, _ ->
+                flowOf(AgentLlmStreamEvent.Failure("user not qualified to use ai function", AgentLlmErrorType.NotQualified))
+            }
+        )
+        unqualifiedVm.dispatch(AgentAction.InputChanged("Hello"))
+        unqualifiedVm.dispatch(AgentAction.SendMessage)
+        unqualifiedVm.awaitPendingSend()
+        assertEquals(false, unqualifiedVm.uiState.value.isAiQualified)
+        assertEquals(AgentLlmErrorType.NotQualified, unqualifiedVm.uiState.value.errorType)
+        assertEquals(AgentLlmNetworkHelper.NOT_QUALIFIED_MESSAGE, unqualifiedVm.uiState.value.errorMessage)
+
+        val tooLargeVm = createViewModel(
+            llmStreamer = { _, _ ->
+                flowOf(AgentLlmStreamEvent.Failure("request body exceeds size limit", AgentLlmErrorType.PayloadTooLarge))
+            }
+        )
+        tooLargeVm.dispatch(AgentAction.InputChanged("Hello"))
+        tooLargeVm.dispatch(AgentAction.SendMessage)
+        tooLargeVm.awaitPendingSend()
+        assertEquals(AgentLlmErrorType.PayloadTooLarge, tooLargeVm.uiState.value.errorType)
+        assertEquals(AgentLlmNetworkHelper.PAYLOAD_TOO_LARGE_MESSAGE, tooLargeVm.uiState.value.errorMessage)
+
+        val rateLimitedVm = createViewModel(
+            llmStreamer = { _, _ ->
+                flowOf(AgentLlmStreamEvent.Failure("too many requests, please try again later", AgentLlmErrorType.RateLimited))
+            }
+        )
+        rateLimitedVm.dispatch(AgentAction.InputChanged("Hello"))
+        rateLimitedVm.dispatch(AgentAction.SendMessage)
+        rateLimitedVm.awaitPendingSend()
+        assertEquals(AgentLlmErrorType.RateLimited, rateLimitedVm.uiState.value.errorType)
+        assertEquals(AgentLlmNetworkHelper.RATE_LIMITED_MESSAGE, rateLimitedVm.uiState.value.errorMessage)
+
+        val serviceUnavailableVm = createViewModel(
+            llmStreamer = { _, _ ->
+                flowOf(AgentLlmStreamEvent.Failure("agent llm service is not configured on server", AgentLlmErrorType.ServiceUnavailable))
+            }
+        )
+        serviceUnavailableVm.dispatch(AgentAction.InputChanged("Hello"))
+        serviceUnavailableVm.dispatch(AgentAction.SendMessage)
+        serviceUnavailableVm.awaitPendingSend()
+        assertEquals(AgentLlmErrorType.ServiceUnavailable, serviceUnavailableVm.uiState.value.errorType)
+        assertEquals(AgentLlmNetworkHelper.SERVICE_UNAVAILABLE_MESSAGE, serviceUnavailableVm.uiState.value.errorMessage)
     }
 
     @Test
@@ -357,7 +598,7 @@ class AgentViewModelTest {
         val viewModel = createViewModel(
             repository = repository,
             llmStreamer = { _, _ ->
-                flowOf(AgentLlmStreamEvent.Failure("API Key is required."))
+                flowOf(AgentLlmStreamEvent.Failure("upstream llm request timed out", AgentLlmErrorType.UpstreamError))
             }
         )
 
@@ -368,7 +609,7 @@ class AgentViewModelTest {
         val state = viewModel.uiState.value
         assertFalse(state.isSending)
         assertFalse(state.isThinking)
-        assertEquals("API Key is required.", state.errorMessage)
+        assertEquals("upstream llm request timed out", state.errorMessage)
         assertEquals(1, state.messages.size)
         assertEquals(AgentRole.User, state.messages[0].role)
         assertEquals("Hello", state.messages[0].content)
@@ -386,7 +627,7 @@ class AgentViewModelTest {
             llmStreamer = { _, _ ->
                 flowOf(
                     AgentLlmStreamEvent.TextDelta("Partial response"),
-                    AgentLlmStreamEvent.Failure("Connection lost.")
+                    AgentLlmStreamEvent.Failure("Connection lost.", AgentLlmErrorType.Network)
                 )
             }
         )
@@ -450,7 +691,7 @@ class AgentViewModelTest {
     fun dismissErrorClearsErrorMessage() = runBlocking {
         val viewModel = createViewModel(
             llmStreamer = { _, _ ->
-                flowOf(AgentLlmStreamEvent.Failure("API Key is required."))
+                flowOf(AgentLlmStreamEvent.Failure("Upstream error", AgentLlmErrorType.UpstreamError))
             }
         )
 
@@ -460,6 +701,7 @@ class AgentViewModelTest {
         viewModel.dispatch(AgentAction.DismissError)
 
         assertNull(viewModel.uiState.value.errorMessage)
+        assertNull(viewModel.uiState.value.errorType)
     }
 
     @Test
@@ -513,7 +755,6 @@ class AgentViewModelTest {
         val state = viewModel.uiState.value
         assertEquals("deep", state.selectedModel.id)
         assertEquals("Deep", state.selectedModel.displayName)
-        assertEquals("claude-opus-5-5", state.selectedModel.llmModelId)
         assertEquals("deep", preferencesStore.getSelectedModelId())
 
         val recreated = createViewModel(preferencesStore = preferencesStore)
@@ -571,10 +812,8 @@ class AgentViewModelTest {
         assertEquals(listOf("conv-recent", "conv-old"), state.conversations.map { it.id })
         assertEquals(2, state.messages.size)
         assertEquals("Recent answer", state.messages[1].content)
-        // Older conversation messages should not be fetched on startup
         assertEquals(listOf("conv-recent"), repository.getMessagesCalls)
 
-        // Switching to older conversation triggers lazy load once
         viewModel.dispatch(AgentAction.OpenConversation("conv-old"))
         viewModel.awaitConversationLoad()
 
@@ -585,7 +824,6 @@ class AgentViewModelTest {
         assertEquals("Old answer", switchedState.messages[1].content)
         assertEquals(listOf("conv-recent", "conv-old"), repository.getMessagesCalls)
 
-        // Re-opening already loaded conversation does not query again
         viewModel.dispatch(AgentAction.OpenConversation("conv-recent"))
         viewModel.dispatch(AgentAction.OpenConversation("conv-old"))
         assertEquals(listOf("conv-recent", "conv-old"), repository.getMessagesCalls)
@@ -632,23 +870,19 @@ class AgentViewModelTest {
         viewModel.dispatch(AgentAction.InputChanged("Write code"))
         viewModel.dispatch(AgentAction.SendMessage)
 
-        // User message saved immediately
         assertEquals(1, repository.saveMessageCalls.size)
         assertEquals(AgentRole.User, repository.saveMessageCalls.first().role)
 
-        // Before throttle interval: no assistant draft persisted yet
         now += 500L
         streamChannel.send(AgentLlmStreamEvent.TextDelta("fun main() {"))
         assertEquals(1, repository.saveMessageCalls.size)
 
-        // Reaching throttle interval: assistant draft persisted as Sending
         now += STREAM_DRAFT_PERSIST_INTERVAL_MS
         streamChannel.send(AgentLlmStreamEvent.TextDelta(" println(1) }"))
         assertEquals(2, repository.saveMessageCalls.size)
         assertEquals(AgentMessageStatus.Sending, repository.saveMessageCalls.last().status)
         assertEquals("fun main() { println(1) }", repository.saveMessageCalls.last().content)
 
-        // Completing stream persists final Sent status
         now += 200L
         streamChannel.send(AgentLlmStreamEvent.Completed)
         streamChannel.close()
@@ -682,7 +916,6 @@ class AgentViewModelTest {
         val firstConvId = firstSession.uiState.value.currentConversationId
         val firstMessageIds = firstSession.uiState.value.messages.map { it.id }.toSet()
 
-        // Simulate app restart with fresh ViewModel instance
         val secondSession = createViewModel(
             repository = repository,
             preferencesStore = preferencesStore,
@@ -704,7 +937,6 @@ class AgentViewModelTest {
         assertEquals(AgentRole.Assistant, restored.messages[1].role)
         assertEquals("First reply", restored.messages[1].content)
 
-        // Continue conversation after restart -> new message IDs must not collide
         secondSession.dispatch(AgentAction.InputChanged("Second prompt"))
         secondSession.dispatch(AgentAction.SendMessage)
         secondSession.awaitPendingSend()
@@ -715,7 +947,6 @@ class AgentViewModelTest {
         assertFalse(afterSecondTurn[2].id in firstMessageIds)
         assertFalse(afterSecondTurn[3].id in firstMessageIds)
 
-        // Create new conversation after restart -> ID must not collide with restored one
         secondSession.dispatch(AgentAction.CreateConversation)
         assertNotEquals(firstConvId, secondSession.uiState.value.currentConversationId)
     }
@@ -741,7 +972,6 @@ class AgentViewModelTest {
         viewModel.awaitPendingSend()
         assertEquals(1, repository.snapshotConversationIds().size)
 
-        // Simulate logout clear
         preferencesStore.clear()
         repository.clearAll()
 
@@ -751,7 +981,6 @@ class AgentViewModelTest {
         assertEquals("balanced", resetState.selectedModel.id)
         assertTrue(repository.snapshotConversationIds().isEmpty())
 
-        // Recreated ViewModel after re-login starts clean
         val postLogoutViewModel = createViewModel(
             repository = repository,
             preferencesStore = preferencesStore

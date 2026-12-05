@@ -26,11 +26,15 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
+import constant.RouteConstants
 import extension.clickableNoRipple
 import global.AppColors
+import helper.AgentLlmErrorType
+import helper.NetworkHelper
 import hideSoftwareKeyboard
 import org.jetbrains.compose.resources.stringResource
 import setClipboardContent
+import store.AppStore
 import ui.fragment.agent.AgentChatContent
 import ui.fragment.agent.AgentChatInputBar
 import ui.fragment.agent.AgentConversationDrawer
@@ -38,7 +42,11 @@ import ui.fragment.agent.AgentErrorBanner
 import ui.fragment.agent.AgentHeader
 import ui.widget.BaseImmersiveScene
 import zhoutools.composeapp.generated.resources.Res
+import zhoutools.composeapp.generated.resources.agent_login_required
+import zhoutools.composeapp.generated.resources.agent_not_qualified
+import zhoutools.composeapp.generated.resources.agent_refresh
 import zhoutools.composeapp.generated.resources.copied
+import zhoutools.composeapp.generated.resources.login
 
 @Composable
 fun AgentFragment(
@@ -48,9 +56,19 @@ fun AgentFragment(
     val viewModel = viewModel { AgentViewModel() }
     val state by viewModel.uiState.collectAsState()
     val copiedMessage = stringResource(Res.string.copied)
+    val loginRequiredMessage = stringResource(Res.string.agent_login_required)
+    val notQualifiedMessage = stringResource(Res.string.agent_not_qualified)
+    val loginActionText = stringResource(Res.string.login)
+    val refreshActionText = stringResource(Res.string.agent_refresh)
+    val currentToken = AppStore.loginToken
+    val currentBaseUrl = NetworkHelper.getBaseUrl()
     var showDrawerOverlay by remember { mutableStateOf(false) }
     val drawerVisibleState = remember { MutableTransitionState(false) }
     var scrollToTopSignal by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(currentBaseUrl, currentToken) {
+        viewModel.dispatch(AgentAction.RefreshModels(force = false))
+    }
 
     fun openDrawer() {
         showDrawerOverlay = true
@@ -113,16 +131,51 @@ fun AgentFragment(
                     modifier = Modifier.weight(1f)
                 )
 
-                AgentErrorBanner(
-                    message = state.errorMessage,
-                    onDismiss = {
-                        viewModel.dispatch(AgentAction.DismissError)
+                when {
+                    state.requiresLogin -> {
+                        AgentErrorBanner(
+                            message = state.errorMessage ?: loginRequiredMessage,
+                            actionText = loginActionText,
+                            onAction = {
+                                AppStore.loginToken = ""
+                                navController.navigate(RouteConstants.ROUTE_LOGIN) {
+                                    launchSingleTop = true
+                                    navController.graph.startDestinationRoute?.let { startRoute ->
+                                        popUpTo(startRoute) {
+                                            inclusive = true
+                                        }
+                                    }
+                                }
+                            }
+                        )
                     }
-                )
+
+                    state.isAiQualified == false -> {
+                        AgentErrorBanner(
+                            message = state.errorMessage
+                                ?.takeIf { state.errorType == AgentLlmErrorType.NotQualified }
+                                ?: notQualifiedMessage,
+                            actionText = refreshActionText,
+                            actionEnabled = !state.isLoadingModels,
+                            onAction = {
+                                viewModel.dispatch(AgentAction.RefreshModels(force = true))
+                            }
+                        )
+                    }
+
+                    else -> {
+                        AgentErrorBanner(
+                            message = state.errorMessage,
+                            onDismiss = {
+                                viewModel.dispatch(AgentAction.DismissError)
+                            }
+                        )
+                    }
+                }
 
                 AgentChatInputBar(
                     value = state.inputText,
-                    enabled = !state.isSending,
+                    enabled = state.canSend,
                     onValueChange = {
                         viewModel.dispatch(AgentAction.InputChanged(it))
                     },

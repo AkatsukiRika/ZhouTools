@@ -58,10 +58,11 @@ object NetworkHelper {
         }
     }
 
-    private fun getBaseUrl() = if (AppStore.customServerUrl.isEmpty()) {
-        "https://www.tang-ping.top"
-    } else {
-        AppStore.customServerUrl
+    const val DEFAULT_SERVER_BASE_URL = "https://www.tang-ping.top"
+
+    fun getBaseUrl(): String {
+        val customUrl = AppStore.customServerUrl.trim().trimEnd('/')
+        return customUrl.ifEmpty { DEFAULT_SERVER_BASE_URL }
     }
 
     /**

@@ -32,20 +32,31 @@ import zhoutools.composeapp.generated.resources.ic_send
 @Composable
 internal fun AgentErrorBanner(
     message: String?,
-    onDismiss: () -> Unit
+    onDismiss: (() -> Unit)? = null,
+    actionText: String? = null,
+    actionEnabled: Boolean = true,
+    onAction: (() -> Unit)? = null
 ) {
     if (message == null) {
         return
     }
 
+    val bannerModifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 16.dp, vertical = 8.dp)
+        .clip(RoundedCornerShape(8.dp))
+        .background(AppColors.Red.copy(alpha = 0.12f))
+        .let { base ->
+            if (onDismiss != null) {
+                base.clickable(onClick = onDismiss)
+            } else {
+                base
+            }
+        }
+        .padding(horizontal = 12.dp, vertical = 10.dp)
+
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(AppColors.Red.copy(alpha = 0.12f))
-            .clickable(onClick = onDismiss)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+        modifier = bannerModifier,
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
@@ -55,6 +66,25 @@ internal fun AgentErrorBanner(
             fontWeight = FontWeight.Bold,
             modifier = Modifier.weight(1f)
         )
+
+        if (actionText != null && onAction != null) {
+            Box(
+                modifier = Modifier
+                    .padding(start = 10.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (actionEnabled) AppColors.Theme else Color.LightGray)
+                    .clickable(enabled = actionEnabled, onClick = onAction)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = actionText,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
     }
 }
 

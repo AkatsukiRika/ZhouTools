@@ -3,11 +3,13 @@ package ui.fragment
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import helper.AgentLlmConfig
+import helper.AgentLlmErrorType
 import helper.AgentLlmMessage
 import helper.AgentLlmNetworkHelper
-import helper.AgentLlmProtocol
 import helper.AgentLlmRole
 import helper.AgentLlmStreamEvent
+import helper.AgentModelsResult
+import helper.NetworkHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -22,6 +24,7 @@ import logger
 import repository.AgentConversationRepository
 import repository.AgentPersistence
 import repository.AgentPreferencesStore
+import store.AppStore
 import util.TimeUtil
 import kotlin.random.Random
 
@@ -30,16 +33,23 @@ data class AgentState(
     val currentConversationId: String = DEFAULT_AGENT_CONVERSATION_ID,
     val availableModels: List<AgentModel> = AgentModel.defaults(),
     val selectedModelId: String = DEFAULT_AGENT_MODEL_ID,
+    val isAiQualified: Boolean? = null,
+    val isLoadingModels: Boolean = false,
+    val requiresLogin: Boolean = false,
     val messages: List<AgentMessage> = AgentConversation.initial().messages,
     val inputText: String = "",
     val isSending: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val errorType: AgentLlmErrorType? = null
 ) {
     val selectedModel: AgentModel
         get() = availableModels.firstOrNull { it.id == selectedModelId } ?: availableModels.first()
 
     val isThinking: Boolean
         get() = messages.any { it.isThinkingPlaceholder }
+
+    val canSend: Boolean
+        get() = !isSending && !requiresLogin && isAiQualified != false
 }
 
 data class AgentConversation(
@@ -62,19 +72,14 @@ data class AgentConversation(
 
 data class AgentModel(
     val id: String,
-    val displayName: String,
-    val llmModelId: String
+    val displayName: String
 ) {
     companion object {
         fun defaults(): List<AgentModel> {
             return listOf(
-                AgentModel(id = "fast", displayName = "Fast", llmModelId = "claude-haiku-5-5"),
-                AgentModel(
-                    id = DEFAULT_AGENT_MODEL_ID,
-                    displayName = "Balanced",
-                    llmModelId = "claude-sonnet-5-5"
-                ),
-                AgentModel(id = "deep", displayName = "Deep", llmModelId = "claude-opus-5-5")
+                AgentModel(id = "fast", displayName = "Fast"),
+                AgentModel(id = DEFAULT_AGENT_MODEL_ID, displayName = "Balanced"),
+                AgentModel(id = "deep", displayName = "Deep")
             )
         }
     }
@@ -110,6 +115,7 @@ sealed interface AgentAction {
     data object SendMessage : AgentAction
     data class RetryMessage(val messageId: String) : AgentAction
     data object DismissError : AgentAction
+    data class RefreshModels(val force: Boolean = true) : AgentAction
     data object CreateConversation : AgentAction
     data class OpenConversation(val conversationId: String) : AgentAction
     data class SelectModel(val modelId: String) : AgentAction
@@ -127,6 +133,12 @@ class AgentViewModel(
         AgentLlmConfig,
         List<AgentLlmMessage>
     ) -> Flow<AgentLlmStreamEvent> = AgentLlmNetworkHelper::streamChatCompletion,
+    private val modelsFetcher: suspend (
+        token: String,
+        baseUrl: String
+    ) -> AgentModelsResult = AgentLlmNetworkHelper::fetchModels,
+    private val tokenProvider: () -> String = { AppStore.loginToken },
+    private val baseUrlProvider: () -> String = NetworkHelper::getBaseUrl,
     private val repository: AgentConversationRepository = AgentPersistence.repository,
     private val preferencesStore: AgentPreferencesStore = AgentPersistence.preferencesStore,
     private val clock: () -> Long = TimeUtil::currentTimeMillis,
@@ -141,6 +153,8 @@ class AgentViewModel(
     private var pendingSendJob: Job? = null
     private var initialLoadJob: Job? = null
     private var loadConversationJob: Job? = null
+    private var modelsLoadJob: Job? = null
+    private var lastLoadedServerKey: Pair<String, String>? = null
     private var hasUserMutatedConversations = false
     private val loadedConversationIds = mutableSetOf<String>()
 
@@ -153,11 +167,12 @@ class AgentViewModel(
         _uiState.value = AgentState(
             conversations = listOf(initialConversation),
             currentConversationId = initialConversation.id,
-            selectedModelId = loadSavedModelId(),
+            selectedModelId = loadSavedModelId(AgentModel.defaults()),
             messages = emptyList()
         )
         observeRepositoryClear()
         loadInitialData()
+        refreshModels(force = true)
     }
 
     internal suspend fun awaitPendingSend() {
@@ -170,6 +185,10 @@ class AgentViewModel(
 
     internal suspend fun awaitConversationLoad() {
         loadConversationJob?.join()
+    }
+
+    internal suspend fun awaitModelsLoad() {
+        modelsLoadJob?.join()
     }
 
     fun dispatch(action: AgentAction) {
@@ -187,7 +206,11 @@ class AgentViewModel(
             }
 
             is AgentAction.DismissError -> {
-                _uiState.update { it.copy(errorMessage = null) }
+                _uiState.update { it.copy(errorMessage = null, errorType = null) }
+            }
+
+            is AgentAction.RefreshModels -> {
+                refreshModels(force = action.force)
             }
 
             is AgentAction.CreateConversation -> {
@@ -204,13 +227,97 @@ class AgentViewModel(
         }
     }
 
-    private fun loadSavedModelId(): String {
+    private fun loadSavedModelId(availableModels: List<AgentModel>): String {
         val savedModelId = runCatching { preferencesStore.getSelectedModelId() }.getOrNull()
-        val availableModels = AgentModel.defaults()
-        return if (savedModelId != null && availableModels.any { it.id == savedModelId }) {
-            savedModelId
-        } else {
-            DEFAULT_AGENT_MODEL_ID
+        return when {
+            savedModelId != null && availableModels.any { it.id == savedModelId } -> savedModelId
+            availableModels.any { it.id == DEFAULT_AGENT_MODEL_ID } -> DEFAULT_AGENT_MODEL_ID
+            else -> availableModels.first().id
+        }
+    }
+
+    private fun refreshModels(force: Boolean) {
+        if (modelsLoadJob?.isActive == true) {
+            return
+        }
+
+        val token = tokenProvider().trim()
+        val baseUrl = baseUrlProvider()
+        val serverKey = baseUrl to token
+        val currentState = _uiState.value
+        if (!force &&
+            lastLoadedServerKey == serverKey &&
+            currentState.isAiQualified == true &&
+            !currentState.requiresLogin
+        ) {
+            return
+        }
+
+        if (token.isEmpty()) {
+            lastLoadedServerKey = null
+            _uiState.update {
+                it.copy(
+                    isLoadingModels = false,
+                    requiresLogin = true,
+                    isAiQualified = null,
+                    errorType = AgentLlmErrorType.Unauthorized,
+                    errorMessage = AgentLlmNetworkHelper.LOGIN_REQUIRED_MESSAGE
+                )
+            }
+            return
+        }
+
+        modelsLoadJob = activeScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            _uiState.update { it.copy(isLoadingModels = true) }
+            try {
+                when (val result = modelsFetcher(token, baseUrl)) {
+                    is AgentModelsResult.Success -> {
+                        lastLoadedServerKey = serverKey
+                        val remoteModels = result.models.map { remote ->
+                            AgentModel(id = remote.id, displayName = remote.displayName)
+                        }
+                        _uiState.update { current ->
+                            val updatedModels = remoteModels.ifEmpty { current.availableModels }
+                            val resolvedModelId = when {
+                                updatedModels.any { it.id == current.selectedModelId } -> current.selectedModelId
+                                else -> loadSavedModelId(updatedModels)
+                            }
+                            val clearAuthOrQualificationError =
+                                current.errorType == AgentLlmErrorType.Unauthorized ||
+                                    (result.isAiQualified && current.errorType == AgentLlmErrorType.NotQualified)
+                            current.copy(
+                                availableModels = updatedModels,
+                                selectedModelId = resolvedModelId,
+                                isAiQualified = result.isAiQualified,
+                                isLoadingModels = false,
+                                requiresLogin = false,
+                                errorMessage = if (clearAuthOrQualificationError) null else current.errorMessage,
+                                errorType = if (clearAuthOrQualificationError) null else current.errorType
+                            )
+                        }
+                    }
+
+                    is AgentModelsResult.Failure -> {
+                        _uiState.update { current ->
+                            if (result.type == AgentLlmErrorType.Unauthorized) {
+                                current.copy(
+                                    isLoadingModels = false,
+                                    requiresLogin = true,
+                                    errorType = AgentLlmErrorType.Unauthorized,
+                                    errorMessage = formatErrorMessage(result.type, result.message)
+                                )
+                            } else {
+                                current.copy(isLoadingModels = false)
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.e(e) { "Failed to fetch agent models" }
+                _uiState.update { it.copy(isLoadingModels = false) }
+            }
         }
     }
 
@@ -231,6 +338,9 @@ class AgentViewModel(
         pendingSendJob = null
         loadConversationJob?.cancel()
         loadConversationJob = null
+        modelsLoadJob?.cancel()
+        modelsLoadJob = null
+        lastLoadedServerKey = null
         loadedConversationIds.clear()
         hasUserMutatedConversations = false
         val freshConversation = createDraftConversation(updatedAt = 0L)
@@ -238,7 +348,11 @@ class AgentViewModel(
         _uiState.value = AgentState(
             conversations = listOf(freshConversation),
             currentConversationId = freshConversation.id,
+            availableModels = AgentModel.defaults(),
             selectedModelId = DEFAULT_AGENT_MODEL_ID,
+            isAiQualified = null,
+            isLoadingModels = false,
+            requiresLogin = false,
             messages = emptyList()
         )
     }
@@ -296,7 +410,8 @@ class AgentViewModel(
                 currentConversationId = conversation.id,
                 messages = conversation.messages,
                 inputText = "",
-                errorMessage = null
+                errorMessage = null,
+                errorType = null
             )
         }
     }
@@ -311,7 +426,8 @@ class AgentViewModel(
                 currentConversationId = conversation.id,
                 messages = conversation.messages,
                 inputText = "",
-                errorMessage = null
+                errorMessage = null,
+                errorType = null
             )
         }
 
@@ -377,6 +493,28 @@ class AgentViewModel(
             return
         }
 
+        val token = tokenProvider().trim()
+        if (token.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    requiresLogin = true,
+                    errorType = AgentLlmErrorType.Unauthorized,
+                    errorMessage = AgentLlmNetworkHelper.LOGIN_REQUIRED_MESSAGE
+                )
+            }
+            return
+        }
+
+        if (state.isAiQualified == false) {
+            _uiState.update {
+                it.copy(
+                    errorType = AgentLlmErrorType.NotQualified,
+                    errorMessage = AgentLlmNetworkHelper.NOT_QUALIFIED_MESSAGE
+                )
+            }
+            return
+        }
+
         hasUserMutatedConversations = true
         val targetConversationId = state.currentConversationId
         loadedConversationIds.add(targetConversationId)
@@ -419,15 +557,16 @@ class AgentViewModel(
                 conversations = updatedConversations,
                 inputText = "",
                 isSending = true,
-                errorMessage = null
+                requiresLogin = false,
+                errorMessage = null,
+                errorType = null
             )
         }
 
         val config = AgentLlmConfig(
-            protocol = AgentLlmProtocol.Anthropic,
-            apiKey = AGENT_LLM_API_KEY,
-            baseUrl = AGENT_LLM_BASE_URL,
-            model = state.selectedModel.llmModelId
+            token = token,
+            modelId = state.selectedModel.id,
+            baseUrl = baseUrlProvider()
         )
 
         pendingSendJob = activeScope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -492,7 +631,8 @@ class AgentViewModel(
                             val failedSnapshot = failAssistantMessage(
                                 conversationId = targetConversationId,
                                 messageId = assistantPlaceholder.id,
-                                errorMessage = event.message
+                                errorType = event.type,
+                                errorMessage = formatErrorMessage(event.type, event.message)
                             )
                             persistFailureOutcome(
                                 expectedClearVersion = sendClearVersion,
@@ -525,6 +665,7 @@ class AgentViewModel(
                         val failedSnapshot = failAssistantMessage(
                             conversationId = targetConversationId,
                             messageId = assistantPlaceholder.id,
+                            errorType = AgentLlmErrorType.Unknown,
                             errorMessage = null
                         )
                         persistFailureOutcome(
@@ -541,6 +682,7 @@ class AgentViewModel(
                 val failedSnapshot = failAssistantMessage(
                     conversationId = targetConversationId,
                     messageId = assistantPlaceholder.id,
+                    errorType = AgentLlmErrorType.Network,
                     errorMessage = null
                 )
                 persistFailureOutcome(
@@ -612,7 +754,7 @@ class AgentViewModel(
             it.id == messageId && it.role == AgentRole.User && it.status == AgentMessageStatus.Failed
         } ?: return
 
-        _uiState.update { it.copy(inputText = failedMessage.content, errorMessage = null) }
+        _uiState.update { it.copy(inputText = failedMessage.content, errorMessage = null, errorType = null) }
         sendMessage()
     }
 
@@ -709,7 +851,7 @@ class AgentViewModel(
         _uiState.update { current ->
             val targetConversation = current.conversations.firstOrNull { it.id == conversationId }
             if (targetConversation == null) {
-                return@update current.copy(isSending = false, errorMessage = null)
+                return@update current.copy(isSending = false, errorMessage = null, errorType = null)
             }
             var completedMessage: AgentMessage? = null
             val updatedMessages = targetConversation.messages.map { message ->
@@ -744,7 +886,8 @@ class AgentViewModel(
                 },
                 conversations = updatedConversations,
                 isSending = false,
-                errorMessage = null
+                errorMessage = null,
+                errorType = null
             )
         }
         return snapshot
@@ -753,16 +896,23 @@ class AgentViewModel(
     private fun failAssistantMessage(
         conversationId: String,
         messageId: String,
+        errorType: AgentLlmErrorType,
         errorMessage: String?
     ): MessagePersistenceSnapshot? {
         val now = clock()
+        val resolvedMessage = errorMessage ?: AGENT_LLM_REQUEST_FAILED_MESSAGE
         var snapshot: MessagePersistenceSnapshot? = null
         _uiState.update { current ->
             val targetConversation = current.conversations.firstOrNull { it.id == conversationId }
+            val nextRequiresLogin = current.requiresLogin || errorType == AgentLlmErrorType.Unauthorized
+            val nextIsAiQualified = if (errorType == AgentLlmErrorType.NotQualified) false else current.isAiQualified
             if (targetConversation == null) {
                 return@update current.copy(
                     isSending = false,
-                    errorMessage = errorMessage ?: AGENT_LLM_REQUEST_FAILED_MESSAGE
+                    requiresLogin = nextRequiresLogin,
+                    isAiQualified = nextIsAiQualified,
+                    errorMessage = resolvedMessage,
+                    errorType = errorType
                 )
             }
             var failedMessage: AgentMessage? = null
@@ -800,14 +950,52 @@ class AgentViewModel(
                 },
                 conversations = updatedConversations,
                 isSending = false,
-                errorMessage = errorMessage ?: AGENT_LLM_REQUEST_FAILED_MESSAGE
+                requiresLogin = nextRequiresLogin,
+                isAiQualified = nextIsAiQualified,
+                errorMessage = resolvedMessage,
+                errorType = errorType
             )
         }
         return snapshot
     }
 
+    private fun formatErrorMessage(
+        type: AgentLlmErrorType,
+        rawMessage: String?
+    ): String = when (type) {
+        AgentLlmErrorType.Unauthorized -> {
+            if (rawMessage == AgentLlmNetworkHelper.LOGIN_REQUIRED_MESSAGE) {
+                AgentLlmNetworkHelper.LOGIN_REQUIRED_MESSAGE
+            } else {
+                AgentLlmNetworkHelper.SESSION_EXPIRED_MESSAGE
+            }
+        }
+
+        AgentLlmErrorType.NotQualified -> AgentLlmNetworkHelper.NOT_QUALIFIED_MESSAGE
+
+        AgentLlmErrorType.PayloadTooLarge -> AgentLlmNetworkHelper.PAYLOAD_TOO_LARGE_MESSAGE
+
+        AgentLlmErrorType.RateLimited -> {
+            if (rawMessage?.contains("concurrent", ignoreCase = true) == true) {
+                AGENT_CONCURRENT_LIMIT_MESSAGE
+            } else {
+                AgentLlmNetworkHelper.RATE_LIMITED_MESSAGE
+            }
+        }
+
+        AgentLlmErrorType.ServiceUnavailable -> AgentLlmNetworkHelper.SERVICE_UNAVAILABLE_MESSAGE
+
+        AgentLlmErrorType.InvalidRequest,
+        AgentLlmErrorType.UpstreamError,
+        AgentLlmErrorType.Network,
+        AgentLlmErrorType.ParseError,
+        AgentLlmErrorType.Unknown -> rawMessage?.trim()?.takeIf { it.isNotEmpty() }
+            ?: AgentLlmNetworkHelper.defaultMessageForErrorType(type)
+    }
+
     private fun List<AgentMessage>.toLlmMessages(): List<AgentLlmMessage> {
         return filterNot { it.isThinkingPlaceholder }
+            .filter { it.content.isNotBlank() }
             .map { message ->
                 AgentLlmMessage(
                     role = message.role.toLlmRole(),
@@ -852,8 +1040,8 @@ class AgentViewModel(
 private const val DEFAULT_AGENT_CONVERSATION_ID = "agent-conversation-initial"
 private const val DEFAULT_AGENT_CONVERSATION_TITLE = "New Conversation"
 private const val DEFAULT_AGENT_MODEL_ID = "balanced"
-private const val AGENT_LLM_API_KEY = ""
-private const val AGENT_LLM_BASE_URL = ""
 private const val AGENT_LLM_REQUEST_FAILED_MESSAGE = "LLM request failed."
+private const val AGENT_CONCURRENT_LIMIT_MESSAGE =
+    "Too many concurrent requests. Please wait for the current response to finish."
 private const val MAX_AGENT_CONVERSATION_TITLE_LENGTH = 48
 internal const val STREAM_DRAFT_PERSIST_INTERVAL_MS = 1500L
