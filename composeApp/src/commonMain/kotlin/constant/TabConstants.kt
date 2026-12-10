@@ -17,6 +17,10 @@ object TabConstants {
     private const val KEY_DEPOSIT = "tab_deposit"
     private const val KEY_AGENT = "tab_agent"
 
+    const val MAX_HOME_TABS = 5
+    const val DEFAULT_HOME_TAB_LIST =
+        "[\"tab_time_card\",\"tab_schedule\",\"tab_memo\",\"tab_deposit\",\"tab_settings\"]"
+
     val DEFAULT_HOME_TABS = listOf(
         TAB_TIME_CARD,
         TAB_SCHEDULE,
@@ -35,6 +39,7 @@ object TabConstants {
         return tabKeys
             .mapNotNull(::tabIdFromKey)
             .distinct()
+            .take(MAX_HOME_TABS)
             .ifEmpty { DEFAULT_HOME_TABS }
     }
 

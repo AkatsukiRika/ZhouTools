@@ -33,12 +33,20 @@ fun DebugScene(navController: NavHostController) {
         .fillMaxSize()
         .background(Color.Black)
     ) {
-        DebugColumn(navController, uiState)
+        DebugColumn(
+            navController = navController,
+            uiState = uiState,
+            onRefreshRemoteConfig = viewModel::refreshRemoteConfig
+        )
     }
 }
 
 @Composable
-private fun DebugColumn(navController: NavHostController, uiState: DebugState) {
+private fun DebugColumn(
+    navController: NavHostController,
+    uiState: DebugState,
+    onRefreshRemoteConfig: () -> Unit
+) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -77,6 +85,50 @@ private fun DebugColumn(navController: NavHostController, uiState: DebugState) {
             fontFamily = FontFamily.Monospace,
             color = Color.Green
         )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = "version = ${uiState.remoteConfigVersion.ifEmpty { "(none)" }}",
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+            fontFamily = FontFamily.Monospace,
+            color = Color.Green
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = "etag = ${uiState.remoteConfigEtag.ifEmpty { "(none)" }}",
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+            fontFamily = FontFamily.Monospace,
+            color = Color.Green
+        )
+
+        if (uiState.lastRefreshStatus.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Text(
+                text = "status = ${uiState.lastRefreshStatus}",
+                modifier = Modifier.align(Alignment.CenterHorizontally),
+                fontFamily = FontFamily.Monospace,
+                color = Color.Green
+            )
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        DebugButton(
+            modifier = Modifier.align(Alignment.CenterHorizontally),
+            onClick = onRefreshRemoteConfig
+        ) {
+            Text(
+                text = if (uiState.isRefreshing) "Refreshing..." else "Refresh Remote Config",
+                modifier = Modifier.padding(horizontal = 16.dp).padding(vertical = 8.dp),
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                color = Color.Green
+            )
+        }
     }
 }
 

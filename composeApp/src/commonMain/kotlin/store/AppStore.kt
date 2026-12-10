@@ -20,6 +20,11 @@ object AppStore : KotStoreModel(storeName = PREFERENCES_NAME) {
     var isCurrentBalanceSet by booleanStore(key = "is_current_balance_set", default = false)
     var currentBalance by longStore(key = "current_balance", default = 0L)
     var agentSelectedModelId by stringStore(key = "agent_selected_model_id", default = "")
+    var remoteConfigEtag by stringStore(key = "remote_config_etag", default = "")
+    var remoteConfigVersion by stringStore(key = "remote_config_version", default = "")
+    var remoteConfigJson by stringStore(key = "remote_config_json", default = "{}")
+    var remoteConfigLastFetchTime by longStore(key = "remote_config_last_fetch_time", default = 0L)
+    var remoteConfigBaseUrl by stringStore(key = "remote_config_base_url", default = "")
 
     fun clearCache() {
         timeCards = "{}"

@@ -24,7 +24,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.navigation.NavHostController
-import com.tangping.lib.firebase.DEFAULT_HOME_TAB_LIST
 import constant.RouteConstants
 import constant.TabConstants
 import global.AppColors
@@ -74,7 +73,7 @@ fun HomeScene(navController: NavHostController) {
     }
 
     val homeTabs = remember(cachedHomeTabList) {
-        TabConstants.parseHomeTabList(cachedHomeTabList ?: DEFAULT_HOME_TAB_LIST)
+        TabConstants.parseHomeTabList(cachedHomeTabList ?: TabConstants.DEFAULT_HOME_TAB_LIST)
     }
     val initialPage = homeTabs.indexOf(selectedTabId).takeIf { it >= 0 } ?: 0
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { homeTabs.size })

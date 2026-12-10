@@ -44,6 +44,7 @@ import extension.toHourMinString
 import extension.toMonthDayString
 import getAppVersion
 import global.AppColors
+import helper.RemoteConfigHelper
 import helper.SyncHelper
 import repository.AgentPersistence
 import helper.WorkHoursHelper
@@ -254,6 +255,8 @@ fun SettingsFragment(
             },
             onConfirm = {
                 showServerDialog = false
+                val previousUrl = AppStore.customServerUrl
+                var updated = false
                 if (it.isNotEmpty()) {
                     if (it.isValidUrl().not()) {
                         scope.launch {
@@ -261,9 +264,16 @@ fun SettingsFragment(
                         }
                     } else {
                         AppStore.customServerUrl = it
+                        updated = previousUrl != it
                     }
                 } else {
                     AppStore.customServerUrl = ""
+                    updated = previousUrl.isNotEmpty()
+                }
+                if (updated) {
+                    scope.launch {
+                        RemoteConfigHelper.fetchAndActivate(force = true)
+                    }
                 }
             }
         )
