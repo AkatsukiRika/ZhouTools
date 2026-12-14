@@ -109,7 +109,6 @@ fun AgentFragment(
                     }
             ) {
                 AgentHeader(
-                    navController = navController,
                     state = state,
                     onOpenDrawer = {
                         openDrawer()

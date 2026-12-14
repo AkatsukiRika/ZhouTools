@@ -31,15 +31,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.navigation.NavHostController
-import constant.TabConstants
 import global.AppColors
 import hideSoftwareKeyboard
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 import ui.fragment.AgentModel
 import ui.fragment.AgentState
-import ui.widget.AutoSyncIndicator
 import zhoutools.composeapp.generated.resources.Res
 import zhoutools.composeapp.generated.resources.agent
 import zhoutools.composeapp.generated.resources.agent_model
@@ -49,7 +46,6 @@ import zhoutools.composeapp.generated.resources.ic_menu
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun AgentHeader(
-    navController: NavHostController,
     state: AgentState,
     onOpenDrawer: () -> Unit,
     onSelectModel: (String) -> Unit,
@@ -85,8 +81,6 @@ internal fun AgentHeader(
             fontWeight = FontWeight.ExtraBold,
             modifier = Modifier.padding(start = 12.dp)
         )
-
-        AutoSyncIndicator(navController, TabConstants.TAB_AGENT)
 
         Spacer(modifier = Modifier.weight(1f))
 
