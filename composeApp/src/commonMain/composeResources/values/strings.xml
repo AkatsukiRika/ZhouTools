@@ -157,6 +157,7 @@
     <string name="agent">Agent</string>
     <string name="agent_message_hint">Message Agent</string>
     <string name="agent_new_chat">New Chat</string>
+    <string name="agent_delete_chat_confirm">Delete the chat “%1$s”?</string>
     <string name="agent_model">Model</string>
     <string name="agent_empty_title">How can I help you today?</string>
     <string name="agent_empty_subtitle">Start a conversation with our cutting-edge Agent.</string>

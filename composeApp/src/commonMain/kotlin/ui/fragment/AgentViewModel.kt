@@ -13,9 +13,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.updateAndGet
@@ -54,11 +57,14 @@ class AgentViewModel(
     private var nextMessageId = 1L
     private var nextConversationId = 1L
     private var pendingSendJob: Job? = null
+    private val deletingIds = mutableSetOf<String>()
     private var modelsLoadJob: Job? = null
     private var lastLoadedServerKey: Pair<String, String>? = null
 
     private val state = MutableStateFlow(initialAgentState(createDraft(), savedModelId()))
     val uiState: StateFlow<AgentState> = state.asStateFlow()
+    private val _conversationDeleted = MutableSharedFlow<Unit>()
+    val conversationDeleted = _conversationDeleted.asSharedFlow()
 
     private val history = AgentHistory(scope, repository) { commit(it) }
     private val replies = AgentReplyStream(repository, llmStreamer, clock, ::commit)
@@ -89,6 +95,7 @@ class AgentViewModel(
                     history.open(action.conversationId)
                 }
             }
+            is AgentAction.DeleteConversation -> deleteConversation(action.conversationId)
             AgentAction.SendMessage -> sendMessage()
             is AgentAction.RetryMessage -> {
                 val failed = state.value.messages.firstOrNull {
@@ -97,6 +104,37 @@ class AgentViewModel(
                 commit(AgentEvent.RetryRequested(failed.content))
                 sendMessage()
             }
+        }
+    }
+
+    private fun deleteConversation(id: String) {
+        val conversation = state.value.conversations.firstOrNull { it.id == id } ?: return
+        if (!deletingIds.add(id)) return
+
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val sending = conversation.messages.lastOrNull { it.status == AgentMessageStatus.Sending }
+            try {
+                // A background reply can still write to this chat after the user switches chats.
+                if (sending != null) pendingSendJob?.cancelAndJoin()
+                history.delete(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.e(e) { "Failed to delete agent conversation id=$id" }
+                commit(AgentEvent.ConversationDeleteFailed(id, sending?.id))
+                return@launch
+            } finally {
+                deletingIds.remove(id)
+            }
+
+            val current = state.value
+            if (current.conversations.none { it.id == id }) return@launch
+            val draft = if (current.conversations.size == 1) {
+                createDraft().also { history.markEdited(it.id) }
+            } else null
+            val updated = commit(AgentEvent.ConversationDeleted(id, draft, sending != null))
+            if (current.currentConversationId == id) history.loadIfNeeded(updated.currentConversationId)
+            _conversationDeleted.emit(Unit)
         }
     }
 
@@ -158,7 +196,7 @@ class AgentViewModel(
     private fun sendMessage() {
         val current = state.value
         val prompt = current.inputText.trim()
-        if (current.isSending || prompt.isEmpty()) return
+        if (current.isSending || current.currentConversationId in deletingIds || prompt.isEmpty()) return
 
         val token = tokenProvider().trim()
         if (token.isEmpty()) {

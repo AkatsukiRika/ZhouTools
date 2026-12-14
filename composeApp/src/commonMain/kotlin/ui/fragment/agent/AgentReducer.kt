@@ -27,6 +27,8 @@ internal sealed interface AgentEvent {
     data class HistoryRestored(val conversations: List<AgentConversation>, val keepCurrent: Boolean) : AgentEvent
     data class ConversationCreated(val draft: AgentConversation) : AgentEvent
     data class ConversationOpened(val id: String) : AgentEvent
+    data class ConversationDeleted(val id: String, val draft: AgentConversation?, val cancelledSend: Boolean) : AgentEvent
+    data class ConversationDeleteFailed(val id: String, val cancelledMessageId: String?) : AgentEvent
     data class MessagesLoaded(val id: String, val messages: List<AgentMessage>) : AgentEvent
 
     data class SendBlocked(val type: AgentLlmErrorType) : AgentEvent
@@ -84,6 +86,12 @@ internal fun AgentState.reduce(event: AgentEvent): AgentState = when (event) {
     is AgentEvent.ConversationCreated -> copy(conversations = listOf(event.draft) + conversations)
         .openConversation(event.draft.id)
     is AgentEvent.ConversationOpened -> openConversation(event.id)
+    is AgentEvent.ConversationDeleted -> {
+        val remaining = event.draft?.let { listOf(it) } ?: conversations.filterNot { it.id == event.id }
+        val updated = copy(conversations = remaining, isSending = isSending && !event.cancelledSend)
+        if (currentConversationId == event.id) updated.openConversation(remaining.first().id) else updated
+    }
+    is AgentEvent.ConversationDeleteFailed -> onDeleteFailed(event)
     is AgentEvent.MessagesLoaded -> mergeMessages(event)
 
     is AgentEvent.SendBlocked -> if (event.type == AgentLlmErrorType.Unauthorized) {
@@ -117,6 +125,15 @@ private fun AgentState.withModels(result: AgentModelsResult.Success, savedId: St
 
 private fun AgentState.openConversation(id: String) =
     copy(currentConversationId = id, inputText = "", errorMessage = null, errorType = null)
+
+private fun AgentState.onDeleteFailed(event: AgentEvent.ConversationDeleteFailed): AgentState {
+    val conversation = conversations.firstOrNull { it.id == event.id } ?: return this
+    val message = "Unable to delete chat. Please try again."
+    val replyId = event.cancelledMessageId ?: return copy(errorMessage = message, errorType = null)
+    return updateReply(
+        AgentEvent.ReplyUpdated(event.id, replyId, AgentLlmStreamEvent.Failure(message), conversation.updatedAt)
+    )
+}
 
 private fun AgentState.mergeMessages(loaded: AgentEvent.MessagesLoaded): AgentState {
     val updated = conversations.map { conversation ->

@@ -94,6 +94,7 @@ sealed interface AgentAction {
     data class RefreshModels(val force: Boolean = true) : AgentAction
     data object CreateConversation : AgentAction
     data class OpenConversation(val conversationId: String) : AgentAction
+    data class DeleteConversation(val conversationId: String) : AgentAction
     data class SelectModel(val modelId: String) : AgentAction
 }
 

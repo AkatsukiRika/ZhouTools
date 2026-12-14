@@ -79,6 +79,10 @@ fun AgentFragment(
         drawerVisibleState.targetState = false
     }
 
+    LaunchedEffect(viewModel) {
+        viewModel.conversationDeleted.collect { closeDrawer() }
+    }
+
     LaunchedEffect(drawerVisibleState.currentState, drawerVisibleState.targetState, drawerVisibleState.isIdle) {
         if (drawerVisibleState.isIdle && !drawerVisibleState.currentState && !drawerVisibleState.targetState) {
             showDrawerOverlay = false
@@ -218,6 +222,9 @@ fun AgentFragment(
                     onOpenConversation = {
                         viewModel.dispatch(AgentAction.OpenConversation(it))
                         closeDrawer()
+                    },
+                    onDeleteConversation = {
+                        viewModel.dispatch(AgentAction.DeleteConversation(it))
                     }
                 )
             }

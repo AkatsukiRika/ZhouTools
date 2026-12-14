@@ -53,6 +53,17 @@ internal class AgentHistory(
     fun open(id: String) {
         keepCurrent = true
         commit(AgentEvent.ConversationOpened(id))
+        loadIfNeeded(id)
+    }
+
+    suspend fun delete(id: String) {
+        // Finish merging any startup snapshot before removing the conversation.
+        awaitRestore()
+        repository.deleteConversation(id)
+        loadedIds.remove(id)
+    }
+
+    fun loadIfNeeded(id: String) {
         if (id in loadedIds) return
 
         loadJob?.cancel()

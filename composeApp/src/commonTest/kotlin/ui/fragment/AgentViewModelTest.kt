@@ -24,7 +24,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.lighthousegames.logging.KmLogging
 import repository.AgentConversationRepository
 import repository.AgentConversationSummary
 import repository.AgentPreferencesStore
@@ -745,6 +747,147 @@ class AgentViewModelTest {
         val state = viewModel.uiState.value
         assertEquals(firstConversationId, state.currentConversationId)
         assertEquals("First chat", state.messages[0].content)
+    }
+
+    @Test
+    fun deletionNotifiesDrawerOnlyAfterStorageAndStateAreUpdated() = runBlocking {
+        val store = InMemoryAgentConversationRepository()
+        val gate = CompletableDeferred<Unit>()
+        val repository = object : AgentConversationRepository by store {
+            override suspend fun deleteConversation(conversationId: String) {
+                gate.await()
+                store.deleteConversation(conversationId)
+            }
+        }
+        store.seedConversation("chat", "Chat", 1L, 1L, emptyList())
+        val viewModel = createViewModel(repository = repository)
+        val notifications = mutableListOf<String>()
+        val listener = launch(Dispatchers.Unconfined) {
+            viewModel.conversationDeleted.collect { notifications.add(viewModel.uiState.value.currentConversationId) }
+        }
+        viewModel.dispatch(AgentAction.DeleteConversation("chat"))
+        assertTrue(notifications.isEmpty())
+
+        gate.complete(Unit)
+        listener.cancel()
+        assertTrue(store.snapshotConversationIds().isEmpty())
+        assertNotEquals("chat", notifications.single())
+        assertEquals(viewModel.uiState.value.currentConversationId, notifications.single())
+    }
+
+    @Test
+    fun deletingCurrentChatLoadsNextChatAndDeletingLastChatCreatesEmptyDraft() = runBlocking {
+        val repository = InMemoryAgentConversationRepository()
+        val older = AgentMessage("m1", AgentRole.User, "First", 1L, AgentMessageStatus.Sent)
+        repository.seedConversation("first", "First", 1L, 1L, listOf(older))
+        repository.seedConversation("second", "Second", 2L, 2L, listOf(older.copy(id = "m2", content = "Second")))
+        val viewModel = createViewModel(repository = repository)
+        viewModel.dispatch(AgentAction.SelectModel("deep"))
+        viewModel.dispatch(AgentAction.InputChanged("Unsent"))
+
+        viewModel.dispatch(AgentAction.DeleteConversation("second"))
+        viewModel.awaitConversationLoad()
+
+        val remaining = viewModel.uiState.value
+        assertEquals(listOf("first"), remaining.conversations.map { it.id })
+        assertEquals("first", remaining.currentConversationId)
+        assertEquals(listOf(older), remaining.messages)
+        assertEquals("", remaining.inputText)
+        assertEquals(listOf("first"), repository.snapshotConversationIds())
+        assertTrue(repository.snapshotMessages("second").isEmpty())
+
+        viewModel.dispatch(AgentAction.DeleteConversation("first"))
+
+        val empty = viewModel.uiState.value
+        assertEquals(empty.conversations.single().id, empty.currentConversationId)
+        assertNotEquals("first", empty.currentConversationId)
+        assertTrue(empty.messages.isEmpty())
+        assertEquals("deep", empty.selectedModelId)
+        assertTrue(empty.canSend)
+        assertTrue(repository.snapshotConversationIds().isEmpty())
+    }
+
+    @Test
+    fun deletingChatWithBackgroundReplyStopsItAndPreservesCurrentInput() = runBlocking {
+        val repository = InMemoryAgentConversationRepository()
+        val stream = Channel<AgentLlmStreamEvent>(Channel.UNLIMITED)
+        val viewModel = createViewModel(repository = repository, llmStreamer = { _, _ -> stream.receiveAsFlow() })
+        val sendingId = viewModel.uiState.value.currentConversationId
+        viewModel.dispatch(AgentAction.InputChanged("Question"))
+        viewModel.dispatch(AgentAction.SendMessage)
+        stream.send(AgentLlmStreamEvent.TextDelta("Partial"))
+        viewModel.dispatch(AgentAction.CreateConversation)
+        val draftId = viewModel.uiState.value.currentConversationId
+        viewModel.dispatch(AgentAction.InputChanged("Keep this"))
+
+        viewModel.dispatch(AgentAction.DeleteConversation(sendingId))
+        stream.send(AgentLlmStreamEvent.Completed)
+        stream.close()
+        viewModel.awaitPendingSend()
+
+        val state = viewModel.uiState.value
+        assertEquals(draftId, state.conversations.single().id)
+        assertEquals(draftId, state.currentConversationId)
+        assertEquals("Keep this", state.inputText)
+        assertTrue(state.canSend)
+        assertTrue(repository.snapshotConversationIds().isEmpty())
+    }
+
+    @Test
+    fun deletingAnotherChatDoesNotInterruptCurrentReply() = runBlocking {
+        val stream = Channel<AgentLlmStreamEvent>(Channel.UNLIMITED)
+        val viewModel = createViewModel(llmStreamer = { _, _ -> stream.receiveAsFlow() })
+        val otherId = viewModel.uiState.value.currentConversationId
+        viewModel.dispatch(AgentAction.CreateConversation)
+        viewModel.dispatch(AgentAction.InputChanged("Question"))
+        viewModel.dispatch(AgentAction.SendMessage)
+
+        viewModel.dispatch(AgentAction.DeleteConversation(otherId))
+        assertTrue(viewModel.uiState.value.isSending)
+        stream.send(AgentLlmStreamEvent.TextDelta("Answer"))
+        stream.send(AgentLlmStreamEvent.Completed)
+        stream.close()
+        viewModel.awaitPendingSend()
+
+        assertEquals("Answer", viewModel.uiState.value.messages.last().content)
+        assertTrue(viewModel.uiState.value.canSend)
+    }
+
+    @Test
+    fun failedDeletionKeepsChatAndReleasesCancelledReply() = runBlocking {
+        val repository = object : AgentConversationRepository by InMemoryAgentConversationRepository() {
+            override suspend fun deleteConversation(conversationId: String) {
+                error("Delete failed")
+            }
+        }
+        val stream = Channel<AgentLlmStreamEvent>(Channel.UNLIMITED)
+        val viewModel = createViewModel(repository = repository, llmStreamer = { _, _ -> stream.receiveAsFlow() })
+        val id = viewModel.uiState.value.currentConversationId
+        viewModel.dispatch(AgentAction.InputChanged("Question"))
+        viewModel.dispatch(AgentAction.SendMessage)
+
+        var notified = false
+        val listener = launch(Dispatchers.Unconfined) {
+            viewModel.conversationDeleted.collect { notified = true }
+        }
+        // The platform logger calls android.util.Log, which is unavailable in local JVM tests.
+        val loggingEnabled = KmLogging.isLoggingError
+        try {
+            KmLogging.isLoggingError = false
+            viewModel.dispatch(AgentAction.DeleteConversation(id))
+            stream.close()
+            viewModel.awaitPendingSend()
+        } finally {
+            KmLogging.isLoggingError = loggingEnabled
+            listener.cancel()
+        }
+
+        val state = viewModel.uiState.value
+        assertFalse(notified)
+        assertEquals(id, state.currentConversationId)
+        assertEquals("Question", state.messages.single().content)
+        assertTrue(state.canSend)
+        assertFalse(state.errorMessage.isNullOrBlank())
     }
 
     @Test
