@@ -14,6 +14,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -27,6 +28,7 @@ import kotlinx.coroutines.runBlocking
 import repository.AgentConversationRepository
 import repository.AgentConversationSummary
 import repository.AgentPreferencesStore
+import ui.fragment.agent.STREAM_DRAFT_PERSIST_INTERVAL_MS
 
 class AgentViewModelTest {
 
@@ -949,6 +951,64 @@ class AgentViewModelTest {
 
         secondSession.dispatch(AgentAction.CreateConversation)
         assertNotEquals(firstConvId, secondSession.uiState.value.currentConversationId)
+    }
+
+    @Test
+    fun streamWithoutTerminalEventFinalizesOnlyVisibleReplies() = runBlocking {
+        val repository = InMemoryAgentConversationRepository()
+        val viewModel = createViewModel(
+            repository = repository,
+            llmStreamer = { _, messages ->
+                val text = if (messages.last().content == "first") "answer" else "  "
+                flowOf(AgentLlmStreamEvent.TextDelta(text))
+            }
+        )
+
+        viewModel.dispatch(AgentAction.InputChanged("first"))
+        viewModel.dispatch(AgentAction.SendMessage)
+        viewModel.awaitPendingSend()
+        val first = viewModel.uiState.value
+        assertFalse(first.isSending)
+        assertEquals(AgentMessageStatus.Sent, first.messages.last().status)
+        assertEquals("answer", first.messages.last().content)
+        assertEquals(first.messages, repository.snapshotMessages(first.currentConversationId))
+
+        viewModel.dispatch(AgentAction.InputChanged("second"))
+        viewModel.dispatch(AgentAction.SendMessage)
+        viewModel.awaitPendingSend()
+        val second = viewModel.uiState.value
+        assertFalse(second.isSending)
+        assertEquals(AgentLlmErrorType.Unknown, second.errorType)
+        assertEquals(listOf("first", "answer", "second"), second.messages.map { it.content })
+        assertEquals(second.messages, repository.snapshotMessages(second.currentConversationId))
+    }
+
+    @Test
+    fun repositoryClearDuringRestoreDiscardsPendingHistory() = runBlocking {
+        val store = InMemoryAgentConversationRepository()
+        val gate = CompletableDeferred<Unit>()
+        val repository = object : AgentConversationRepository by store {
+            override suspend fun getMessages(conversationId: String): List<AgentMessage> {
+                val messages = store.getMessages(conversationId)
+                gate.await()
+                return messages
+            }
+        }
+        store.seedConversation(
+            "old", "Old topic", 1L, 2L,
+            listOf(AgentMessage("user", AgentRole.User, "old question", 1L, AgentMessageStatus.Sent))
+        )
+        val viewModel = createViewModel(repository = repository)
+        assertEquals(listOf("old"), store.getMessagesCalls)
+
+        repository.clearAll()
+        val cleared = viewModel.uiState.value
+        gate.complete(Unit)
+        viewModel.awaitInitialLoad()
+
+        assertEquals(cleared, viewModel.uiState.value)
+        assertTrue(cleared.messages.isEmpty())
+        assertNotEquals("old", cleared.currentConversationId)
     }
 
     @Test
