@@ -257,8 +257,8 @@ class AgentViewModelTest {
                 AgentModelsResult.Success(
                     isAiQualified = true,
                     models = listOf(
-                        AgentRemoteModel(id = "fast", displayName = "Fast Tier"),
-                        AgentRemoteModel(id = "balanced", displayName = "Balanced Tier")
+                        AgentRemoteModel("fast", "Fast Tier", "Everyday tasks"),
+                        AgentRemoteModel("balanced", "Balanced Tier", "Writing and analysis")
                     )
                 )
             }
@@ -267,7 +267,9 @@ class AgentViewModelTest {
 
         val state = viewModel.uiState.value
         assertEquals(listOf("fast", "balanced"), state.availableModels.map { it.id })
+        assertEquals("Everyday tasks", state.availableModels.first().description)
         assertEquals("Balanced Tier", state.selectedModel.displayName)
+        assertEquals("Writing and analysis", state.selectedModel.description)
         assertEquals("balanced", state.selectedModelId)
     }
 

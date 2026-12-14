@@ -48,7 +48,8 @@ data class AgentConversation(
 
 data class AgentModel(
     val id: String,
-    val displayName: String
+    val displayName: String,
+    val description: String = ""
 ) {
     companion object {
         fun defaults(): List<AgentModel> {

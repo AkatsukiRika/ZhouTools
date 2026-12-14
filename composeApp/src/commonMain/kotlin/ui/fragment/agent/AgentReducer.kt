@@ -109,7 +109,9 @@ private fun List<AgentModel>.resolveModelId(savedId: String?): String =
         ?: first().id
 
 private fun AgentState.withModels(result: AgentModelsResult.Success, savedId: String?): AgentState {
-    val models = result.models.map { AgentModel(it.id, it.displayName) }.ifEmpty { availableModels }
+    val models = result.models.map {
+        AgentModel(id = it.id, displayName = it.displayName, description = it.description)
+    }.ifEmpty { availableModels }
     val clearError = errorType == AgentLlmErrorType.Unauthorized ||
         (result.isAiQualified && errorType == AgentLlmErrorType.NotQualified)
     return copy(

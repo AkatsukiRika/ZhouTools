@@ -162,9 +162,9 @@ class AgentLlmNetworkHelperTest {
                       "data": {
                         "is_ai_qualified": true,
                         "models": [
-                          {"id": "fast", "display_name": "Fast"},
-                          {"id": "balanced", "display_name": "Balanced"},
-                          {"id": "deep", "display_name": "Deep"}
+                          {"id": "mikan", "display_name": "Mikan", "description": "  Optimized for speed.  "},
+                          {"id": "rinari", "display_name": "Rinari", "description": ""},
+                          {"id": "nori", "display_name": "Nori", "description": "适合复杂推理。"}
                         ]
                       }
                     }
@@ -183,15 +183,34 @@ class AgentLlmNetworkHelperTest {
         assertTrue(result.isAiQualified)
         assertEquals(
             listOf(
-                AgentRemoteModel(id = "fast", displayName = "Fast"),
-                AgentRemoteModel(id = "balanced", displayName = "Balanced"),
-                AgentRemoteModel(id = "deep", displayName = "Deep")
+                AgentRemoteModel("mikan", "Mikan", "Optimized for speed."),
+                AgentRemoteModel("rinari", "Rinari", ""),
+                AgentRemoteModel("nori", "Nori", "适合复杂推理。")
             ),
             result.models
         )
         assertEquals(HttpMethod.Get, capturedRequest?.method)
         assertEquals("https://www.tang-ping.top/api/agent/models", capturedRequest?.url.toString())
         assertEquals("my-jwt", capturedRequest?.headers?.get(HttpHeaders.Authorization))
+    }
+
+    @Test
+    fun missingOrInvalidDescriptionsKeepModelsAvailable() {
+        val result = AgentLlmNetworkHelper.parseModelsResponse(
+            httpStatusCode = 200,
+            responseText = """
+                {"code": 0, "data": {"is_ai_qualified": true, "models": [
+                    {"id": "mikan", "display_name": "Mikan"},
+                    {"id": "rinari", "display_name": "Rinari", "description": null},
+                    {"id": "nori", "display_name": "Nori", "description": 42},
+                    {"id": "kurii", "display_name": "Kurii", "description": {}}
+                ]}}
+            """.trimIndent()
+        )
+
+        assertIs<AgentModelsResult.Success>(result)
+        assertEquals(listOf("mikan", "rinari", "nori", "kurii"), result.models.map { it.id })
+        assertTrue(result.models.all { it.description.isEmpty() })
     }
 
     @Test

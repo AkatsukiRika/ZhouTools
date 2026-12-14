@@ -29,6 +29,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNamingStrategy
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -72,7 +73,8 @@ data class AgentLlmMessage(
 
 data class AgentRemoteModel(
     val id: String,
-    val displayName: String
+    val displayName: String,
+    val description: String = ""
 )
 
 sealed interface AgentModelsResult {
@@ -121,6 +123,7 @@ object AgentLlmNetworkHelper {
     private const val KEY_MODELS = "models"
     private const val KEY_ID = "id"
     private const val KEY_DISPLAY_NAME = "display_name"
+    private const val KEY_DESCRIPTION = "description"
     private const val KEY_CONTENT = "content"
     private const val KEY_TEXT = "text"
 
@@ -482,7 +485,9 @@ object AgentLlmNetworkHelper {
                 val id = obj[KEY_ID]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 val displayName = obj[KEY_DISPLAY_NAME]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                 if (id.isNotEmpty() && displayName.isNotEmpty()) {
-                    AgentRemoteModel(id = id, displayName = displayName)
+                    val description = (obj[KEY_DESCRIPTION] as? JsonPrimitive)
+                        ?.takeIf { it.isString }?.content?.trim().orEmpty()
+                    AgentRemoteModel(id = id, displayName = displayName, description = description)
                 } else {
                     null
                 }
